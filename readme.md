@@ -6,8 +6,6 @@ evaluation pipeline** built on PyTorch Lightning. The reference use case is mult
 prediction of PDE trajectories (PDEBench protocol), but every model can also be used
 standalone as an `nn.Module`.
 
-> Work in progress — models are validated one by one against their original references;
-> see `docs/session-notes.md` for the detailed per-model analysis log.
 
 ## Repository layout
 
@@ -105,7 +103,7 @@ teacher-forced on the ground-truth window, the rest consume the previous predict
   radial spectral error bands in Fourier space. All metrics are computed in model space
   (after the dataset normalization).
 * **Outputs**: a formatted table on stdout, a self-contained `eval_results_<split>.json`
-  (all scalars + full per-step error curves with timestamps), and two English-labelled PNGs —
+  (all scalars + full per-step error curves with timestamps), and two PNGs —
   error evolution vs time step (`RMSE / nRMSE / MAE / R²`) and spectral-band evolution.
 
 ### Interactive visualisation

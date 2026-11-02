@@ -184,10 +184,10 @@ class NormalizedTimeDerivativeMSE(nn.Module):
 
     def forward(self, pred, target, previous, dt):
         """Args:
-            pred: predicted derivative ``du/dt``, shape ``(B, C, H, W, ...)``.
-            target: field at ``t + dt``.
-            previous: field at ``t``.
-            dt: time step size.
+        pred: predicted derivative ``du/dt``, shape ``(B, C, H, W, ...)``.
+        target: field at ``t + dt``.
+        previous: field at ``t``.
+        dt: time step size.
         """
         spatial_dims = tuple(range(2, pred.ndim))
         gt_derivative = (target - previous) / dt
@@ -580,3 +580,111 @@ class SIGReg(nn.Module):
             # z.permute(1, 0, 2) shape: (N, B, D)
             z_pos = z.permute(1, 0, 2)
             return self._sigreg_batched(z_pos)
+
+
+def orthogonality_loss(kernel: torch.Tensor) -> torch.Tensor:
+    """
+    Penalizes deviation from orthonormality of the kernel columns.
+
+    Computes || K^T K - I_M ||^2_F averaged over the batch,
+    where K has shape (B, N, M) with M <= N.
+
+    Args:
+        kernel: Tensor of shape (B, N, M), where B is the batch size,
+                N the number of physical evaluation points,
+                and M the number of retained modes.
+
+    Returns:
+        Scalar loss.
+    """
+    B, N, M = kernel.shape
+    gram = torch.bmm(kernel.transpose(-1, -2), kernel)  # (B, M, M)
+    target = torch.eye(M, device=kernel.device, dtype=kernel.dtype)
+    diff = gram - target.unsqueeze(0)
+    return (diff**2).sum(dim=(-2, -1)).mean()
+
+
+def orthogonality_loss_soft(
+    kernel: torch.Tensor,
+    lambda_diag: float = 1.0,
+    lambda_offdiag: float = 1.0,
+) -> torch.Tensor:
+    """
+    Penalizes deviation from orthonormality with separate weights for
+    diagonal (unit norm) and off-diagonal (orthogonality) terms.
+
+    Args:
+        kernel:          Tensor of shape (B, N, M).
+        lambda_diag:     Weight on the || diag(K^T K) - 1 ||^2 term.
+        lambda_offdiag:  Weight on the || offdiag(K^T K) ||^2 term.
+
+    Returns:
+        Scalar loss.
+    """
+    B, N, M = kernel.shape
+    gram = torch.bmm(kernel.transpose(-1, -2), kernel)  # (B, M, M)
+    target = torch.eye(M, device=kernel.device, dtype=kernel.dtype)
+    diff = gram - target.unsqueeze(0)
+
+    eye_mask = torch.eye(M, device=kernel.device, dtype=torch.bool).unsqueeze(0)
+    loss_diag = (diff[eye_mask.expand_as(diff)] ** 2).mean()
+    loss_offdiag = (diff[~eye_mask.expand_as(diff)] ** 2).mean()
+
+    return lambda_diag * loss_diag + lambda_offdiag * loss_offdiag
+
+
+def orthogonality_loss_sampled(
+    kernel: torch.Tensor,
+    n_samples: int = 1024,
+    lambda_diag: float = 1.0,
+    lambda_offdiag: float = 1.0,
+) -> torch.Tensor:
+    """
+    Estimates the orthogonality loss || K^T K - I_M ||^2_F using a random
+    subset of n_samples rows out of N, sampled fresh at each call.
+
+    The sampled Gram matrix is rescaled by ``N / n_samples``, which makes it an
+    unbiased estimator of the full Gram matrix (each row enters with probability
+    ``n_samples / N``). The loss is then computed on that estimate, so its
+    expectation equals the exact hard loss plus a positive variance term — the
+    sampling noise acts as a mild stochastic regularizer and shrinks like
+    O(1 / n_samples) (measured ~1-2 % relative std for s = 1024 out of N = 16384).
+
+    Cost is O(n_samples * M²) instead of O(N * M²).
+
+    Args:
+        kernel:    Tensor of shape (B, N, M), where B is the batch size,
+                 N the number of physical evaluation points,
+                 and M the number of retained modes.
+        n_samples: Number of rows to sample; clamped to ``min(n_samples, N)`` —
+                 with ``n_samples >= N`` the loss equals the exact hard loss.
+        lambda_diag: Weight on the diagonal (unit-norm) term. With a
+            per-mode-normalized forward transform (ITLNO default,
+            ``transform_normalization="mode"``) the effective basis is
+            unit-norm by construction — set this to 0 so only inter-mode
+            orthogonality is penalized.
+        lambda_offdiag: Weight on the off-diagonal (orthogonality) term.
+
+    Returns:
+        Scalar loss, batch-averaged. With equal weights the reduction matches
+        :func:`orthogonality_loss` (hard); with distinct weights each block is
+        averaged separately as in :func:`orthogonality_loss_soft`.
+    """
+    if n_samples < 1:
+        raise ValueError(f"n_samples must be >= 1, got {n_samples}")
+    B, N, M = kernel.shape
+    s = min(int(n_samples), N)
+    idx = torch.randperm(N, device=kernel.device)[:s]
+    k_sub = kernel[:, idx, :]  # (B, s, M)
+    gram = torch.bmm(k_sub.transpose(-1, -2), k_sub) * (N / s)  # unbiased estimate of K^T K
+
+    target = torch.eye(M, device=kernel.device, dtype=kernel.dtype)
+    diff = gram - target.unsqueeze(0)
+
+    if lambda_diag == lambda_offdiag:
+        return (diff**2).sum(dim=(-2, -1)).mean()
+
+    eye_mask = torch.eye(M, device=kernel.device, dtype=torch.bool).unsqueeze(0)
+    loss_diag = (diff[eye_mask.expand_as(diff)] ** 2).mean()
+    loss_offdiag = (diff[~eye_mask.expand_as(diff)] ** 2).mean()
+    return lambda_diag * loss_diag + lambda_offdiag * loss_offdiag

@@ -28,11 +28,25 @@ Model-signature compatibility (auto-detected from ``model.forward``):
 ``DeepONet`` has a different paradigm — ``forward(u, y)`` with a branch net
 evaluating a function and a trunk net consuming query coordinates — and is
 therefore wrapped by its own class, :class:`DeepONetModel`.
+
+Optional basis-orthogonality regularizer: models that expose their
+integral-transform basis as a ``last_kernel`` attribute (declared in the model's
+``__init__``, set during forward, e.g. :class:`~pynop.models.LNO.ITLNO`) can be
+trained with an annealed penalty on the deviation of the basis Gram matrix from
+the identity — set ``TrainingConfig.ortho_loss_weight > 0``; the weight ramps
+linearly from 0 at epoch 0 up to that value over ``ortho_warmup_epochs`` (see
+:class:`MultiStepLightningBase`). The capability is detected once when the
+wrapper is built (a model without the attribute warns at construction and trains
+as if disabled); each step then only reads the kernel cached by the last
+forward. The penalty is computed exactly (``"hard"``/``"soft"``) or estimated
+from a random row sample per call (``"sampled"``, cheaper for large grids).
 """
 
 import inspect
 import json
+import warnings
 from dataclasses import dataclass, asdict
+from functools import partial
 from pathlib import Path
 from typing import Any, Iterable, Optional, Union
 
@@ -43,7 +57,12 @@ from torchmetrics import MeanMetric
 from pytorch_lightning.callbacks import ModelCheckpoint
 
 from ..core import add_noise
-from ..core.loss import NormalizedTimeDerivativeMSE
+from ..core.loss import (
+    NormalizedTimeDerivativeMSE,
+    orthogonality_loss,
+    orthogonality_loss_sampled,
+    orthogonality_loss_soft,
+)
 
 __all__ = [
     "TrainingConfig",
@@ -127,6 +146,37 @@ class TrainingConfig:
         derivative_loss_fn: A loss
             ``loss(pred_derivative, target, previous, dt) -> scalar``, or
             ``None`` to use the default :class:`NormalizedTimeDerivativeMSE`.
+        ortho_loss_weight: Maximum weight of the basis-orthogonality regularizer.
+            The wrapped model must expose its integral-transform basis as a
+            ``last_kernel`` attribute (shape ``(B, N, M)``; declared in the
+            model's ``__init__``, set during forward) — e.g.
+            :class:`~pynop.models.LNO.ITLNO`. Exposure is detected once when the
+            wrapper is built: a model without the attribute warns at construction
+            and trains as if disabled (no per-step check). ``0.0`` disables the
+            term entirely (it is then never computed). The weight is annealed
+            from exactly 0 at epoch 0 up to this value over
+            ``ortho_warmup_epochs``, so early training is not distorted by a
+            strong regularizer.
+        ortho_warmup_epochs: Number of epochs of the linear 0 → max-weight ramp
+            (``≤ 1`` = constant weight from epoch 0). The weight reaches its
+            maximum at epoch ``ortho_warmup_epochs - 1`` and stays there.
+        ortho_loss_type: ``"hard"`` — penalize the full Gram deviation
+            ``||KᵀK - I_M||²_F``; ``"soft"`` — separate weights for the
+            diagonal (unit-norm) and off-diagonal (orthogonality) terms; or
+            ``"sampled"`` — like ``"hard"``/``"soft"`` but estimated from a
+            random subset of ``ortho_n_samples`` rows per call (unbiased Gram
+            estimate, cost O(n_samples·M²) instead of O(N·M²)). With a
+            per-mode-normalized forward transform (ITLNO default,
+            ``transform_normalization="mode"``) the diagonal is already forced
+            to 1 by construction, so only the off-diagonal term carries
+            information — hence the defaults below.
+        ortho_lambda_diag: Soft/sampled mode — weight of the unit-norm
+            (diagonal) term. Default ``0.0`` (see :attr:`ortho_loss_type`).
+        ortho_lambda_offdiag: Soft/sampled mode — weight of the off-diagonal
+            (orthogonality) term. Default ``1.0``.
+        ortho_n_samples: Sampled mode only — number of kernel rows drawn per
+            call to estimate the Gram matrix. Clamped to the actual row count;
+            larger values reduce the estimator variance at higher cost.
         predict_derivative: ``True`` if the network output is the time
             derivative ``du/dt`` (the next state is ``u_t + dt * out``);
             ``False`` if the output is the absolute next state ``u_{t+dt}``.
@@ -152,6 +202,12 @@ class TrainingConfig:
     loss_weights: Any = 1.0
     derivative_loss_weight: float = 1.0
     derivative_loss_fn: Any = None  # None -> NormalizedTimeDerivativeMSE
+    ortho_loss_weight: float = 0.0  # max weight of the basis-orthogonality regularizer (0 disables)
+    ortho_warmup_epochs: int = 1  # linear ramp from 0 to ortho_loss_weight over these epochs (<=1: constant)
+    ortho_loss_type: str = "soft"  # "hard", "soft" or "sampled"
+    ortho_lambda_diag: float = 0.0  # soft/sampled: weight of the unit-norm (diagonal) term
+    ortho_lambda_offdiag: float = 1.0  # soft/sampled: weight of the off-diagonal (orthogonality) term
+    ortho_n_samples: int = 1024  # sampled only: kernel rows drawn per call to estimate the Gram matrix
     predict_derivative: bool = True
     noise_level: float = 0.0  # no noise if 0
     time_normalization: float = 1.0
@@ -291,6 +347,50 @@ class MultiStepLightningBase(pl.LightningModule):
         )
         self.derivative_loss_weight = float(train_config.derivative_loss_weight)
 
+        # Basis-orthogonality regularizer: applies to models that expose their
+        # integral-transform basis as a ``last_kernel`` attribute (declared in
+        # the model's __init__, set during forward, e.g. ITLNO). Capability is
+        # detected once here — not per step — so training_step only reads the
+        # kernel cached by the last forward. Skippable with weight 0; the weight
+        # is annealed from 0 over ``ortho_warmup_epochs`` (see :meth:`_ortho_weight`).
+        self._ortho_enabled = float(train_config.ortho_loss_weight) > 0.0 and hasattr(self.model, "last_kernel")
+        if self._ortho_enabled:
+            if train_config.ortho_loss_type == "hard":
+                self._ortho_fn = orthogonality_loss
+            elif train_config.ortho_loss_type == "soft":
+                self._ortho_fn = partial(
+                    orthogonality_loss_soft,
+                    lambda_diag=float(train_config.ortho_lambda_diag),
+                    lambda_offdiag=float(train_config.ortho_lambda_offdiag),
+                )
+            elif train_config.ortho_loss_type == "sampled":
+                self._ortho_fn = partial(
+                    orthogonality_loss_sampled,
+                    n_samples=int(train_config.ortho_n_samples),
+                    lambda_diag=float(train_config.ortho_lambda_diag),
+                    lambda_offdiag=float(train_config.ortho_lambda_offdiag),
+                )
+            else:
+                raise ValueError(
+                    f"ortho_loss_type must be 'hard', 'soft' or 'sampled', got {train_config.ortho_loss_type!r}."
+                )
+            extra = (
+                f", n_samples={int(train_config.ortho_n_samples)}" if train_config.ortho_loss_type == "sampled" else ""
+            )
+            print(
+                f"Orthogonality regularizer: type={train_config.ortho_loss_type}{extra}, "
+                f"max weight={float(train_config.ortho_loss_weight)} "
+                f"(linear warmup over {int(train_config.ortho_warmup_epochs)} epochs)"
+            )
+        elif float(train_config.ortho_loss_weight) > 0.0:
+            # Weight requested but the model does not expose a kernel: warn once, at
+            # construction (not per step), and train as if disabled.
+            warnings.warn(
+                f"ortho_loss_weight > 0 but {type(self.model).__name__} does not expose a "
+                "`last_kernel` attribute — the orthogonality regularizer is disabled.",
+                UserWarning,
+            )
+
         print(f"predict_derivative: {self.predict_derivative}")
         print(f"Derivative loss: {self.derivative_loss_fn}, with weight: {self.derivative_loss_weight}")
 
@@ -412,6 +512,30 @@ class MultiStepLightningBase(pl.LightningModule):
             progress = (epoch - start_ep) / (final_ep - start_ep)
             return int(min_AR_steps + progress * (max_AR_steps - min_AR_steps))
         return min_AR_steps
+
+    def _ortho_weight(self, epoch: Optional[int] = None) -> float:
+        """Current weight of the basis-orthogonality regularizer.
+
+        Linear ramp from exactly 0 at epoch 0 to ``ortho_loss_weight`` at
+        epoch ``ortho_warmup_epochs - 1``, then constant — so early training is
+        not distorted by a strong regularizer on a still-untrained basis. With
+        a warmup of ≤ 1 epochs the weight is constant from the start; with a
+        maximum weight of 0 it is always 0 (regularizer disabled).
+
+        Args:
+            epoch: Epoch to evaluate at (default: the current one).
+
+        Returns:
+            The regularizer weight for that epoch.
+        """
+        lam_max = float(self.train_config.ortho_loss_weight)
+        if lam_max <= 0.0:
+            return 0.0
+        warmup = max(int(self.train_config.ortho_warmup_epochs), 1)
+        e = self.current_epoch if epoch is None else int(epoch)
+        if warmup == 1 or e >= warmup - 1:
+            return lam_max
+        return float(lam_max * (e / (warmup - 1)))
 
     # ------------------------------------------------------------------
     # Rollout
@@ -590,6 +714,17 @@ class MultiStepLightningBase(pl.LightningModule):
         res = self._rollout(inputs, time_idx, cond, training=True)
         terms = self._finalize(res, inputs.device)
 
+        # Basis-orthogonality regularizer (models exposing ``last_kernel``).
+        # It is a property of the basis, not of any single prediction: it is
+        # computed once per batch from the last forward's kernel and added to
+        # the total loss with its annealed weight — no temporal weighting.
+        ortho_raw = None
+        if self._ortho_enabled:
+            kernel = self.model.last_kernel  # cached by the model's forward during the rollout above
+            if kernel is not None:
+                ortho_raw = self._ortho_fn(kernel)
+                terms["loss"] = terms["loss"] + self._ortho_weight() * ortho_raw
+
         self.train_loss_avg.update(terms["loss"])
 
         # Per-AR-step RMSEs: always logged (CSV/TB/Aim), shown on the progress
@@ -597,6 +732,11 @@ class MultiStepLightningBase(pl.LightningModule):
         for i, rmse in enumerate(terms["step_rmses"]):
             self.log(f"step_{i + 1}", rmse, on_step=False, on_epoch=True, prog_bar=self.show_step_rmse)
         self._log_terms(terms, prefix="")
+        if ortho_raw is not None:
+            # Weighted contribution (what enters the total loss) and the raw
+            # Gram deviation (basis quality, independent of the annealed weight).
+            self.log("ortho_loss", self._ortho_weight() * ortho_raw, on_step=True, on_epoch=True)
+            self.log("ortho_raw", ortho_raw, on_step=True, on_epoch=True)
         self.log("AR_steps", int(res["AR_steps"]), prog_bar=True)
         self.log("loss", terms["loss"], on_step=True, on_epoch=True, prog_bar=True)
         # Both flags: the running mean updates live on the progress bar
@@ -619,6 +759,14 @@ class MultiStepLightningBase(pl.LightningModule):
         inputs, time_idx, cond = self._unpack_batch(batch)
         res = self._rollout(inputs, time_idx, cond, training=False)
         terms = self._finalize(res, inputs.device)
+
+        # Basis quality on the validation set: raw Gram deviation only (no
+        # weight — this is a monitoring quantity, not part of val_loss).
+        if self._ortho_enabled:
+            kernel = self.model.last_kernel  # cached by the model's forward during the rollout above
+            if kernel is not None:
+                with torch.no_grad():
+                    self.log("val_ortho_loss", self._ortho_fn(kernel), on_step=True, on_epoch=True)
 
         self._log_terms(terms, prefix="val_")
         self.log("val_loss", terms["loss"], on_step=True, on_epoch=True, prog_bar=True, logger=True)

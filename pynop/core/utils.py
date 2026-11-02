@@ -150,6 +150,57 @@ def gs_orthogonalization(X, n_iter=5, eps=1e-6):
     return X_out
 
 
+def init_kernel_from_data(x: torch.Tensor, M: int) -> torch.Tensor:
+    """Initialize an orthonormal kernel from the principal spatial modes of data.
+
+    The batch of fields is flattened into a matrix whose rows are the ``N``
+    spatial points and whose columns pool all (sample, channel) vectors; its
+    SVD then yields the dominant *spatial* patterns as left singular vectors.
+    The top-``M`` of them form an orthonormal basis of the data's principal
+    subspace — a natural starting point for a learned integral-transform
+    kernel (e.g. :class:`~pynop.models.LNO.ITLNO`), where it is refined by an
+    orthogonality regularizer during training.
+
+    If ``M`` exceeds the numerical rank of the data matrix, the basis is
+    completed with random vectors orthogonal to the data span (drawn from the
+    global generator — deterministic under a seeded run).
+
+    Args:
+        x: Tensor of shape ``(B, N, C)`` — a few batches of fields with ``N``
+            spatial points and ``C`` channels each.
+        M: Number of modes to retain (must satisfy ``M <= N``).
+
+    Returns:
+        Kernel tensor of shape ``(N, M)`` with orthonormal columns
+        (``K.T @ K = I_M`` up to floating-point precision).
+
+    Raises:
+        ValueError: If ``x`` is not 3-D or ``M > N``.
+    """
+    if x.ndim != 3:
+        raise ValueError(f"Expected x with shape (B, N, C), got {tuple(x.shape)}")
+    B, N, C = x.shape
+    if M <= 0:
+        raise ValueError(f"M must be > 0, got {M}")
+    if M > N:
+        raise ValueError(f"Cannot build an orthonormal (N, M) kernel with M={M} > N={N}.")
+
+    # Rows = space axis, columns = pooled (sample, channel) vectors.
+    x_flat = x.permute(1, 0, 2).reshape(N, B * C)  # (N, B*C)
+    U, _, _ = torch.linalg.svd(x_flat, full_matrices=False)  # U: (N, r), orthonormal cols
+
+    rank = U.shape[1]
+    kernel = U[:, : min(M, rank)].clone()
+
+    if M > rank:
+        # Complete with random vectors in the null space of the data matrix.
+        projector = torch.eye(N, device=x.device, dtype=x.dtype) - U @ U.transpose(-1, -2)
+        Q, _ = torch.linalg.qr(projector @ torch.randn(N, M - rank, device=x.device, dtype=x.dtype))
+        kernel = torch.cat([kernel, Q[:, : M - rank]], dim=1)
+
+    return kernel
+
+
 def add_noise(x, noise_level, max_amplitude=None, max_val=None, positive=False):
     """
     Add random noise to a tensor.

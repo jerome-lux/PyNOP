@@ -1386,3 +1386,330 @@ dataset PDEBench `2d_reaction_diffusion` (`133017.hdf5`).
   en haut de palette Viridis/Reds) : colorbar data à x≈0.56 (entre Pred et Error), colorbar erreur à
   x≈0.90 (à droite du panneau Error, qui finit à 0.89) — aucune superposition. ⚠️ L'inspection JSON seule ne
   suffit pas : les positions par défaut de plotly.js ne sont résolues que côté JS.
+
+
+### 25. ITLNO — régularisation d'orthogonalité de la base annelée (`pynop/models/LNO.py`, `pynop/training/lightning_model.py`, `pynop/core/utils.py`)
+
+**Contexte** : les bases apprises de la transformée intégrale d'ITLNO ne sont pas orthogonales
+(grammatrice `KᵀK` loin de l'identité) → conditionnement dégradé de la projection/reconstruction.
+Objectif de session : forcer l'orthogonalité **par loss dédiée** (pas par re-orthonormalisation dure
+dans le forward — QR/Newton-Schulz, option §6, reportée), avec un **poids annelé** (0 → λ_max) pour ne
+pas déstabiliser le début d'entraînement. Arbitrage utilisateur : **setup A uniquement** — loss ortho sur
+l'architecture actuelle (noyau généré par MLP) ; la variante à noyau explicite `K(N,M)` + init PCA est
+reportée (les briques sont posées, voir ci-dessous).
+
+- **Bug bloquant corrigé en entrée de session** : la ligne `xhat = torch.einsum("bnc,bnm->bmc", x, kernel)`
+  (la transformée intégrale elle-même) avait été supprimée dans l'arbre de travail → `NameError` au premier
+  forward. Restaurée.
+- **`ITLNO.last_kernel`** : le noyau *effectif* (post-norm / post-mixing, forme `(B, H·W, m1·m2)`, avec
+  graphe) est mis en cache dans `forward` — sortie latérale consommée par la régularisation et l'inspection.
+  Pas de changement du contrat de retour de `forward`. L'attribut est **déclaré à None dans `__init__`** :
+  c'est ce qui permet au wrapper Lightning de détecter les modèles « exposant un noyau » à la construction
+  (`hasattr`) plutôt qu'à chaque pas d'entraînement.
+- **Losses ortho** (`pynop/core/loss.py`, ajoutées hors session puis validées ici) :
+  - `orthogonality_loss(K)` = `||KᵀK − I_M||²_F` moyenné sur le batch (somme sur les entrées de la Gram,
+    moyenne sur B) ;
+  - `orthogonality_loss_soft(K, λ_diag, λ_offdiag)` : mêmes termes mais **moyennes séparées** — diagonale
+    (norme unitaire) sur M slots, hors-diagonale (orthogonalité) sur M(M−1) slots. ⚠️ Les deux normalisations
+    diffèrent : `hard ≠ soft(1, 1)` (vérifié par tests à valeurs exactes).
+- **Intégration Lightning — extension de la classe existante** (arbitrage utilisateur : pas de sous-classe
+  dédiée) : le terme ortho est un « régularisateur auxiliaire à poids annelé », même pattern que
+  `derivative_loss_weight`. Protocole minimal côté modèle : attribut `last_kernel` ; tout modèle qui l'expose
+  en bénéficie.
+  - **Nouveaux champs `TrainingConfig`** (désactivés par défaut → configs existantes inchangées) :
+    `ortho_loss_weight` (λ_max, 0 = désactivé), `ortho_warmup_epochs` (rampe linéaire),
+    `ortho_loss_type` (`"hard"`/`"soft"`, défaut `"soft"`), `ortho_lambda_diag` (défaut **0.0**),
+    `ortho_lambda_offdiag` (défaut 1.0).
+  - **Schedule** `_ortho_weight(epoch)` : λ(0) = **0 exactement**, λ(e) = λ_max·min(e/(W−1), 1), constant
+    après l'époque W−1 ; W ≤ 1 → poids constant dès l'époque 0. (Semaine par phase — les époques repartent de
+    0 en `fulltraining`.)
+  - **Application** : dans `training_step`, une fois par batch sur le noyau du dernier forward, **sans
+    pondération temporelle** γ^k (propriété de la base, pas d'une prédiction) ; ajouté au total après
+    `_finalize` (donc non divisé par le nombre de prédictions). Loggé : `ortho_loss` (contribution pondérée)
+    + `ortho_raw` (déviation brute, indépendante du poids annelé). En validation : `val_ortho_loss` brut,
+    sans impact sur `val_loss`. Détection de la capacité **à la construction du wrapper** :
+    `_ortho_enabled = (weight > 0) AND hasattr(model, "last_kernel")` — modèle sans noyau + ortho activé →
+    `UserWarning` à l'init (pas par pas), terme ignoré.
+  - **Plumbing** : clés dans `shared_params` de la config d'entraînement (`build_training_config`).
+- **Choix du défaut `λ_diag = 0`** : avec `transform_normalization="mode"` (défaut ITLNO), le forward divise
+  chaque mode par sa norme L2 → la diagonale de la Gram *effective* est forcée à 1 par construction ; seule
+  l'orthogonalité inter-modes porte de l'information. Avec `"glob"`, remettre `ortho_lambda_diag = 1`.
+- **`init_kernel_from_data(x, M)`** (`pynop/core/utils.py`) — brique pour la variante explicite (reportée) :
+  SVD de la matrice données aplatie (lignes = N points spatiaux, colonnes = échantillons×canaux), retour des
+  **M premiers vecteurs singuliers gauches** `U[:, :M]` (N, M) à colonnes orthonormales = composantes
+  principales *spatiales* ; complétion aléatoire dans le noyau si M > rang. ⚠️ Le snippet d'origine renvoyait
+  `Vt[:M].T` — vecteurs singuliers **droits**, forme (B·C, M), dans l'espace échantillon-canal et non spatial
+  (vérifié numériquement : alignement 1.0 entre `U[:, :M]` de Xᵀ et les vecteurs droits de X).
+- **Vérifié** (env. conda `pytorch`) :
+  - `tests/test_ortho_regularization.py` : **20 tests** — math exactes des deux losses (colonne échelonnée →
+    9.0 en hard ; shear α=0.5 → 0.5625 ; tilt renormalisé β=1 → termes séparés), schedule (λ(0)=0, linéarité,
+    plateau, désactivation), `last_kernel` ITLNO (forme `(B, H·W, M)`, indépendant du signal en mode linéaire /
+    dépendant en mode non-linéaire, gradients sur trunk/branch generators), intégration step (total = base +
+    λ(e)·raw à 1e-5 près, warning sans noyau, `val_ortho_loss` loggé, zéro effet quand désactivé), init PCA
+    (orthonormalité, capture d'énergie > base aléatoire sur données de rang faible, complétion M > rang,
+    erreurs) — tous OK.
+  - Suite complète : **380 tests** passés (aucune régression).
+  - Smoke Trainer réel (ITLNO `linear_kernel=False`, 3 époques, warmup 3) : schedule [0.0, 0.5, 1.0],
+    `ortho_loss`/`ortho_raw`/`val_ortho_loss` dans les métriques, fit terminé ; déviation Gram initiale ~10
+    (justifie l'annelage depuis 0).
+
+**Prochaine étape naturelle (reportée)** : variante à noyau explicite `K(N,M)` apprenable dans ITLNO
+(flag `explicit_kernel` + `grid_size`, paramètre alloué au build pour rester dans l'optimizer) initialisé par
+`init_kernel_from_data` depuis quelques batches du train loader (dans `setup(stage="fit")`, avec garde anti-
+resume via `trainer.ckpt_path`) — le « setup B » discuté en session ; coût à garder en tête : sur grille
+128×128, M=256 → ~16,7 M params (~67 Mo) contre ~0,1 M pour les générateurs MLP (perte d'invariance de
+résolution).
+
+### 26. ITLNO — loss ortho **sampled** : vérification + câblage entraînement + config (`pynop/core/loss.py`, `pynop/training/lightning_model.py`, `pynop/training/train.py`, `configs/`)
+
+**Contexte** : l'utilisateur a ajouté `orthogonality_loss_sampled` (estimation de la Gram sur un sous-ensemble
+de lignes) pour accélérer le calcul, lourd en O(N·M²). Tâche : vérifier l'implémentation et sa compatibilité
+avec l'entraînement d'ITLNO, puis écrire une config d'entraînement dédiée.
+
+- **Vérification mathématique** — le rescaling `N / n_samples` rend la Gram échantillonnée un estimateur
+  **non biaisé** de la Gram complète (chaque ligne entre avec probabilité s/N) ; vérifié statistiquement
+  (erreur relative de Frobenius < 5 % sur 200 tirages). La loss elle-même a un **plancher positif
+  irréductible** : E[L_s] = L_full + Σ_slots Var(Ĝ_slot) > 0, d'ordre M²·N/s — près de la convergence (slots
+  hors-diagonaux ≈ 0) le bruit domine et la loss sampled plafonne au-dessus de 0 ; `n_samples` plus grand →
+  plancher ∝ 1/√s. ⚠️ Piège identifié : l'orthogonalité d'une base aléatoire ne se préserve **pas** sous
+  restriction aux lignes (la cancellation porte sur la somme complète) — seul un support disjoint des colonnes
+  donne un zéro exact (test dédié).
+- **Bug corrigé** : sans clamp, `n_samples > N` → `randperm(N)[:s]` ne renvoie que N lignes mais le rescaling
+  reste N/s ≠ 1 → Gram sous-estimée (ex. grille 16×16 avec s=1024 : facteur 0,25). Maintenant
+  `s = min(n_samples, N)` (+ validation `n_samples ≥ 1`) ; avec s ≥ N la loss sampled est **exactement** la
+  loss hard complète (testé).
+- **Gap de compatibilité corrigé** : (a) le wrapper ne dispatchait que `"hard"`/`"soft"` → la loss sampled
+  était **inaccessible depuis une config** ; ajout du type `"sampled"` + champ `TrainingConfig.ortho_n_samples`
+  (défaut 1024) + clé `shared_params.ortho_n_samples` dans `build_training_config`. (b) La fonction n'avait pas
+  de pondération diag/hors-diag : avec `transform_normalization="mode"` (défaut ITLNO), la diagonale de la Gram
+  *effective* est forcée à 1 par le `/d` du forward — pénaliser `(d_i² − 1)²` sur le noyau brut poussait les
+  normes des modes vers 1 et combattait l'architecture (mesuré à l'init : normes² ≈ 1,4e4 → loss hard 2,3e12
+  dominée par la diagonale). Ajout de `lambda_diag`/`lambda_offdiag` (défauts 1.0/1.0 = comportement d'origine ;
+  poids égaux → réduction « hard », distinctes → moyennes séparées comme `soft`).
+- **Mesures à l'échelle production** (ITLNO `model_ITLNO.json`, grille PDEBench 128×128 → N=16384, M=256, B=4) :
+  - Timing du terme ortho (forward seul) : full hard 5,4 ms / full soft(0,1) 5,9 ms vs **sampled s=1024 : 1,4 ms**
+    (~4×) ; sampled fwd+bwd (`create_graph`) 10,6 ms. Le terme est calculé une fois par batch (pas par pas AR).
+  - Bruit de l'estimateur off-diag seul : full = 2,7e7 vs sampled s=1024 mean 2,72e7 / std 4,5e5 → **~1,7 % relatif**.
+  - Calibration λ_max : loss de tâche de base à l'init ≈ 2,1e7 (données aléatoires) vs raw off-diag ≈ 3,4e7 →
+    `ortho_loss_weight = 1e-2` donne une contribution au poids plein ≈ 3,4e5 (~1–2 % de la loss initiale), qui
+    s'éteint avec l'orthogonalisation ; warmup 50 époques (rampe depuis exactement 0 — vérifiée : e0=0, e10=2,04e-3,
+    e49=1e-2, plateau).
+- **Config** : `configs/training_ITLNO_ortho_sampled.json` = protocole PDEBench inchangé + dans `shared_params` :
+  `ortho_loss_type="sampled"`, `ortho_n_samples=1024`, `ortho_lambda_diag=0.0` (normalisation `"mode"`),
+  `ortho_lambda_offdiag=1.0`, `ortho_loss_weight=1e-2`, `ortho_warmup_epochs=50`. Usage :
+  `python -m pynop.training.train configs/model_ITLNO.json configs/training_ITLNO_ortho_sampled.json [--pretrain]`.
+- **Vérifié** (env. conda `pytorch`) :
+  - `tests/test_ortho_regularization.py` étendu → **29 tests** (nouveaux : égalité exacte sampled=full pour s ≥ N,
+    zéro off-diag sur colonnes à supports disjoints + plancher positif sur base orthonormale aléatoire, non-biaisance
+    de la Gram + bruit décroissant en n, validation `n_samples`, flux de gradients, intégration `training_step` type
+    sampled (loss finie + gradients), contribution exacte total = base + λ(e)·raw avec tirage déterministe, plumbing
+    config). Suite complète : **389 tests** passés.
+  - E2E via le chemin driver réel (`build_model`/`build_losses`/`build_training_config` sur les JSON ci-dessus) :
+    `training_step` finie à l'époque 0 (poids 0) et mi-warmup, backward avec gradients finis sur **tous** les params,
+    pas d'optimizer OK.
+
+### 27. ITLNO — revue de design : RoPE latent, conditionnement global du kernel, normalisation symétrique (`pynop/models/LNO.py`, `configs/`)
+
+**Contexte** : session de revue des 3 points soulevés par l'utilisateur sur ITLNO :
+(1) pertinence de l'intégration de l'input dans le kernel (et alternatives : hypernetwork, attention),
+(2) cohérence des normalisations avec la loss d'orthogonalité, (3) RoPE dans les blocs d'attention latents.
+Toutes les affirmations ci-dessous sont **mesurées** à l'échelle production (`model_ITLNO.json`,
+grille 128×128 → N=16384, M=256, B=4) avant arbitrage.
+
+#### Q3 — RoPE dans les blocs d'attention latents (implémenté)
+
+- Nouveau paramètre `latent_rope: bool = True` (+ `latent_rope_kwargs`, pass-through vers
+  `AdaptiveRoPE2D`). Chaque `TransformerBlock` latent porte un `AdaptiveRoPE2D` piloté par les
+  **coordonnées absolues de la grille des modes m1×m2** (forme 4-D `(B, m1, m2, 2)` → grilles non
+  carrées non ambiguës pour la bande Nyquist). Le PE additif `latent_pe` n'est plus ajouté.
+- `latent_rope=False` restaure le chemin legacy (PE additif MLP) — runs passés reproductibles via
+  config ; aucun changement dans `train.py` (`build_model` passe les kwargs tels quels).
+- Justification : le PE latent additif (§6) cassait l'invariance par permutation des M modes ; RoPE
+  résout le même problème (relatif, dans q/k) sans paramètre supplémentaire.
+
+#### Q1 — Intégration de l'input dans le kernel : mesures + arbitrage utilisateur
+
+**Mesures à l'init (même seed)** — le mixing point par point (`linear_kernel=False`) **dégrade la
+base** : offdiag/diag de KᵀK 0.288 vs 0.149 (trunk seul) ; énergie du mode dominant 44,8 % vs 20,8 % ;
+95 % d'énergie dans 77 modes vs 94/256. Cause : `kernel_mixing` = MLP 1 couche avec bottleneck
+`mlp_dim=128 < M=256` — trunk et branch partagent le même code 128-d → colonnes fortement corrélées.
+Conséquences en cascade mesurées : xhat amplifié ~40× à l'init (colonnes alignées sur les directions
+porteuses d'énergie du signal), overshoot de sortie ~1700× (absorbable par `it_scale_inverse`, mais
+point de départ mal conditionné) ; la loss ortho doit combattre cette pente structurelle dès l'époque 0.
+
+**Arbitrage utilisateur** : `linear_kernel=True` **par défaut** + conditionnement du générateur de base
+par un « hypernetwork » quand le kernel est linéaire.
+
+**Implémentation — conditionnement global par contexte (`kernel_context: bool = True`)** :
+- Mécanisme retenu (et pourquoi pas une génération littérale de poids) : `c = context_mlp(mean-pool(x lifté + cond))`
+  concaténée au PE de chaque point avant le trunk generator → K(n,m) = TrunkMLP([PE(n); c]). C'est un
+  conditionnement « hypernetwork-style » (la base s'adapte à l'état **global** du champ, pas aux valeurs
+  point par point — aucun terme quadratique). Une génération littérale de poids H(c) → W(trunk) aurait coûté
+  **+6–13 M params** (~5–10× le modèle entier : la couche finale du hypernet sort in·h + h·M ≈ 49k valeurs),
+  serait moins expressive qu'un conditionnement d'entrée pour un générateur multi-couches, et casserait
+  `orthogonal_init` (les poids générés ne sont plus initialisables à la construction). Coût réel : ~100 k
+  params supplémentaires.
+- `kernel_context` est forcé à False pour `basis_mode="cheb"` (base fixe de coordonnées, pas de MLP).
+- Mode linéaire sans contexte : le générateur s'évalue **une fois** sur l'input batch-1 puis broadcast
+  (pas de travail par échantillon) ; avec contexte : évaluation plein batch (base par échantillon).
+- Mesures après changement : dépendance au contexte vérifiée (kernel change d'~100 % quand la moyenne
+  globale du champ est décalée), gradients non nuls sur `context_mlp`, cheb ignoré proprement.
+
+**⚠️ Plafond de rang structurel (fait nouveau, à garder en tête)** : un générateur MLP de hidden dim h
+produit M fonctions dans un espace de dimension ≤ h+1 (les colonnes sont combinaisons linéaires des h
+activations cachées + constante). Avec `mlp_dim=128 < M=256`, **la loss d'orthogonalité ne peut jamais
+atteindre 0** — plancher irréductible (mesuré : 95 % de l'énergie du kernel dans ~66–94 modes à l'init).
+Remède si on veut un target atteignable : `mlp_dim ≥ M` dans la config (coût paramétrique négligeable,
+~+100 k params) — non appliqué ici (config volatile, décision utilisateur).
+
+#### Q2 — Normalisations & cohérence avec la loss ortho : mesures + fix complet
+
+**Mesures à l'init (ancien design)** : normes par mode d[m] cv=0.27 ; xhat rms 41 vs input lifté 1.0 ;
+sortie ~1700× trop grande (`it_scale_inverse`=1.0 arbitraire — il faudrait ≈6e-4) ; **dégénérescence
+d'échelle vérifiée exactement** : K→αK et s→s/α laisse la sortie invariante (la loss de tâche ne voit pas
+l'échelle absolue du kernel). Incohérences : (a) asymétrie forward (/d par mode) vs inverse (K brut × 1
+scalaire global) → gains par mode non contrôlés ; (b) loss ortho sur K **brut** dont la magnitude dépend de
+l'échelle (degré de liberté mou via (a)) → le λ_max calibré à l'init dérive pendant l'entraînement.
+
+**Fix implémenté** :
+1. `kernel_norm` (RMSNorm sur M) appliqué au kernel **final** (post-mixing) — jauge row-RMS=1 qui fixe
+   l'échelle absolue du générateur (retire la dégénérescence côté générateurs). Côté effet : en mode
+   non-linéaire, le trunk n'est plus pré-normalisé avant mixing → il entre à échelle comparable au branch
+   (avant, ses éléments ~O(1/√M) étaient structurellement étouffés par le branch O(1)).
+2. φ = K/d calculé une fois et utilisé dans les **deux** transformées (forward ET inverse). La transformée
+   est toujours une projection pondérée propre quelle que soit l'orthogonalité ; `it_scale_inverse`
+   redevient un gain global bien défini (s=1 ↔ projection orthogonale si la base est orthonormale) — init
+   1.0 a enfin un sens.
+3. `last_kernel = φ` (colonnes unitaires, post-jauge) → la loss ortho devient **invariante d'échelle** ;
+   λ_diag=0 reste correct (diagonale exactement 1 par construction).
+4. `transform_normalization` : « mode » = comportement intégré (φᵀx) ; « glob » = facteur N^e apprenable
+   **en plus** des colonnes unitaires (sémantique changée — documenté dans le docstring).
+
+**Recalibration λ_max** (critère §26 : contribution au poids plein ≈ 1–3 % de la loss de tâche initiale,
+mesurée via le chemin driver réel sur données aléatoires) : base task loss à l'init = **1.9e6** (vs 2.1e7
+en ancien design — le conditionnement est bien meilleur), ortho_raw sampled(s=1024) = **0.253** →
+`ortho_loss_weight` : 1e-2 → **1e5** (contribution ≈ 2.5e4 ≈ 1,3 %). Warmup 50 époques inchangé.
+
+#### Configs modifiés
+
+- `configs/model_ITLNO.json` : `"linear_kernel": true` (était false) + `"kernel_context": true` explicite
+  — nouveau design de référence ITLNO PDEBench.
+- `configs/training_ITLNO_ortho_sampled.json` : `ortho_loss_weight = 1e5` (recalibré, cf. ci-dessus).
+
+#### Vérifié (env. conda `pytorch`)
+
+- Smoke tous les combos de configs (linear/non-linear × ctx on/off × cheb × cond_dim × glob × rope/legacy)
+  → forward+backward finis, pas de param mort hors `branch_generator`/`cond_embedding` attendus.
+- Colonnes unitaires : ‖K_m‖ = 1 ± 1e-6 ; Gram diag = 1 exact ; offdiag |mean| ≈ 0.27 (quantité
+  invariante d'échelle).
+- E2E production-scale via le chemin driver réel (`build_model`/`build_losses`/`build_training_config`) :
+  `training_step` finie à l'époque 0 et mi-warmup (ortho active), backward → gradients finis sur tous les
+  params vivants, `context_mlp` non nul.
+- Tests : `TestITLNOLatentRoPE` (7 tests) dans `tests/test_attention_ops.py` + 3 nouveaux tests kernel dans
+  `tests/test_ortho_regularization.py` (colonnes unitaires, conditionnement contexte, cheb ignore le flag) ;
+  `test_itlno_caches_last_kernel_linear_mode` mis à jour (indépendance au signal désormais avec
+  `kernel_context=False`). Suite complète : **400 tests** passés.
+
+#### À discuter / prochaines étapes
+
+- `mlp_dim ≥ M` dans la config si on veut un target d'orthogonalité atteignable (plafond de rang, cf. Q1).
+- Variante à noyau explicite + init PCA (§25, reportée) : toujours applicable — avec le fix Q2 elle est
+  directement compatible : `init_kernel_from_data` renvoie des colonnes orthonormales (‖K_m‖=1), donc
+  φ = K/d = K exactement, sans aucun ajustement d'échelle.
+- A/B à lancer : nouveau design (ctx+rope) vs ancien (non-linear, PE additif) sur PDEBench. ⚠️ Mis à jour
+  §28 : le mixing point par point a été **supprimé** — `"linear_kernel": false` n'est plus reproductible en
+  code ; seule la variante `latent_rope=false` (PE additif latent) reste disponible pour l'A/B.
+
+### 28. ITLNO — simplification : suppression du mixing point par point et de `kernel_norm`, `cond_dim` → concaténation (`pynop/models/LNO.py`, `configs/`, `tests/`)
+
+**Contexte** : suite directe de la revue de design §27, trois demandes utilisateur :
+(1) supprimer le branch generator (+ mixing) et le paramètre `linear_kernel` — les bases sont
+conditionnées **globalement** (`kernel_context`) ; (2) vérifier si la norme après le mixing
+(`kernel_norm`) est encore nécessaire ; (3) faire concaténer le tenseur de conditionnement
+(`cond_dim`, défaut None) à l'input au lieu de l'ancienne sémantique embedding+addition.
+
+#### 1. Suppression du mixing point par point (`linear_kernel` / `branch_generator` / `kernel_mixing`)
+
+- Supprimés : le paramètre `linear_kernel`, les modules `branch_generator` et `kernel_mixing`
+  (+ leurs initialisations orthogonales) et le bloc forward qui concaténait des features du signal
+  point par point au kernel. Le générateur de base n'a plus qu'une seule voie d'entrée : PE + contexte
+  global (`kernel_context`, §27).
+- Justification (mesures §27) : le mixing rend la transformée quadratique en l'input et dégradait le
+  conditionnement de la base à l'init (offdiag/diag KᵀK 0.288 vs 0.149 ; énergie du mode dominant
+  44,8 % vs 20,8 %) — le conditionnement global apporte la dépendance à l'input **sans** terme
+  quadratique → la voie point par point est strictement dominée : supprimée plutôt que conservée en
+  option A/B. ⚠️ Conséquence : les configs legacy `"linear_kernel": false` ne sont plus reproductibles
+  (clé inconnue → `TypeError` au build, `build_model` passe les params tels quels).
+- Configs nettoyés : `configs/model_ITLNO.json` (clé `"linear_kernel"` retirée) et la cellule ITLNO de
+  `notebooks/training_multistep.ipynb` (ligne retirée — notebook legacy, API obsolète sinon).
+
+#### 2. `kernel_norm` supprimé — vérifié non nécessaire
+
+- **Rôle d'origine** (§6/§27) : jauge row-RMS=1 fixant l'échelle absolue du kernel généré pour que
+  `it_scale_inverse` ne dégénère pas avec l'échelle du kernel. Depuis §27 les deux transformées
+  utilisent φ = K/d → la paire est **exactement invariante à toute mise à l'échelle globale** de K
+  (mesuré : max |φ(aK) − φ(K)| ≤ 6e-8 pour a ∈ {0.01, 750}) — le rôle d'origine est obsolète.
+- **Poids apprenables morts (preuve + mesure)** : le poids de `kernel_norm` (M paramètres) s'annule
+  exactement dans la normalisation par colonne φ = K/d. Mesuré : perturber `kernel_norm.weight` par
+  ×[0.3, 2.7] ne change la sortie qu'à ~4e-6 (bruit float32) ; son gradient est ~1e-7 (bruit de
+  flottant) contre O(0.1–10) pour les params vivants ; aucun dérive significative sur 50 pas AdamW.
+- **Ce qui restait** — la contrainte row-RMS couplant tous les M modes à chaque point spatial
+  (énergie de base égale par point) — était un effet de bord non intentionnel, pas un biais
+  inductif délibéré : elle combat la localisation spatiale des modes et coûtait O(N·M) + M params morts.
+- **Effet mesuré** : l'off-diag de Gram à l'init passe de 0.253 → **0.131** (sampled s=1024, chemin
+  driver réel) — la jauge row-RMS gonflait les corrélations inter-modes ; la loss ortho démarre plus
+  proche de son target.
+- **Recalibration λ_max re-vérifiée** (protocole §26/§27 : données aléatoires, phase fulltraining) :
+  base task loss à l'init = 9.4e5, ortho_raw sampled(s=1024) = 0.131 → `ortho_loss_weight = 1e5`
+  donne une contribution au poids plein ≈ **1,4 %** — toujours dans la bande 1–3 % → **pas de
+  recalibration**, config inchangée.
+
+#### 3. `cond_dim` → concaténation à l'input (remplace embedding+addition)
+
+- Ancienne sémantique : `cond_embedding` (MLPBlock D→hidden) + addition aux features liftées.
+  Nouvelle sémantique (cohérente avec FNO / LatentGalerkin) : **concaténation brute** le long de la
+  dimension canaux avant le lifting — `lifting = Linear(in_channels + cond_dim, hidden)` ; plus de
+  module d'embedding.
+- Formes acceptées : `(B, D, H, W)` (champ spatial) ou `(B, D)` (vecteur par échantillon, broadcast en
+  champ constant). `ValueError` explicites dans les 3 cas d'erreur : cond manquant alors que
+  `cond_dim` est posé / cond fourni sans `cond_dim` / forme incohérente (nb de canaux ou extension
+  spatiale).
+- Le vecteur contexte (`kernel_context`) inclut automatiquement le cond (pooling après lifting) — la
+  base s'adapte aussi au conditionnement. La branche locale (`n_local_conv`) ne voit **pas** le cond
+  (détails haute fréquence du champ brut uniquement).
+- ⚠️ Compatibilité checkpoints : un modèle entraîné avec `cond_dim` sous l'ancienne sémantique ne se
+  charge pas dans la nouvelle architecture (jeu de params différent, largeur du lifting changée).
+
+#### Tests & vérification (env. conda `pytorch`)
+
+- `tests/test_ortho_regularization.py` : tests mode linéaire/non-linéaire supprimés ; ajoutés
+  - `test_itlno_basis_reads_only_the_global_summary` — quantitatif : une perturbation point par point
+    de moyenne nulle (amplitude 0.1) déplace la base de ~1–2 % en relatif contre 7–30 % pour un shift
+    global d'amplitude égale (5 seeds vérifiés). ⚠️ Pas d'invariance exacte : `norm1` rescale chaque
+    point par sa propre magnitude **avant** le pooling → fuite O(ε) résiduelle, mesurée et bornée.
+  - `test_itlno_basis_per_sample_independent` — la base de l'échantillon i ne dépend que de son propre
+    vecteur contexte (pas de fuite inter-échantillons).
+  - 3 tests `cond_dim` : concaténation + gradients sur le lifting, équivalence broadcast 2D ↔ champ
+    constant explicite, gestion des erreurs.
+- `tests/test_attention_ops.py` : la config par défaut d'ITLNO n'a plus **aucun** param mort (exclusions
+  `branch_generator`/`cond_embedding` retirées).
+- Suite complète : **404 tests passés**.
+- Smoke production-scale via le chemin driver réel (`build_model` sur `configs/model_ITLNO.json`,
+  grille 128×128, B=4) : forward+backward finis, zéro param mort ; variantes `cond_dim=5` (4D et 2D) OK ;
+  chemins d'erreur → `ValueError` clairs. E2E ortho actif mi-warmup : backward → gradients finis sur tous
+  les params vivants (`context_mlp` max|grad| ~6e3), `val_ortho_loss` loggé en validation. Combos legacy
+  toujours OK : `latent_rope=False`, `kernel_context=False`, `basis_mode="cheb"`,
+  `transform_normalization="glob"`, + branche locale.
+
+#### Reliquats de la session tronquée (§27) non documentés jusque-là
+
+- `readme.md` : bannière « Work in progress » retirée + micro-correction de libellé (PNG).
+- `configs/model_MSSwinNOv2.json` (non suivi) : nouvelle config variante MSSwinNO (grilles 32/16,
+  `enc_num_windows=[8×8, null]`, `model_dim=256³`) — config A/B utilisateur, volatile par convention.
+
+#### Prochaines étapes
+
+- Variante à noyau explicite + init PCA (§25, reportée) : toujours applicable et directement compatible
+  avec le design actuel (`init_kernel_from_data` renvoie des colonnes orthonormales → φ = K/d = K).
+- A/B PDEBench : nouveau design (ctx+rope, sans mixing ni jauge row-RMS) vs runs existants — comparer aux
+  logs Aim/CSV des anciens runs (le code legacy n'est plus reproductible, cf. §1 ci-dessus).
