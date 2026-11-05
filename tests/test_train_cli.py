@@ -93,7 +93,7 @@ def _training_config(h5_path: Path, out_root: Path, pretrain_epochs: int = 2) ->
         },
         "losses": [
             {"name": "DWMSELoss"},
-            {"name": "SpectralLoss", "params": {"beta": 2}},
+            {"name": "SpectralLoss"},
         ],
         "optimizer": {"name": "AdamW", "weight_decay": 5e-4, "betas": [0.9, 0.99]},
         "scheduler": {
@@ -192,9 +192,9 @@ def test_load_json_errors(tmp_path):
 
 
 def test_build_losses_specs():
-    losses = build_losses([{"name": "DWMSELoss"}, {"name": "SpectralLoss", "params": {"beta": 2}}, "MSELoss"])
+    losses = build_losses([{"name": "DWMSELoss"}, {"name": "SpectralLoss", "params": {"alpha": 1.0}}, "MSELoss"])
     assert [type(l).__name__ for l in losses] == ["DWMSELoss", "SpectralLoss", "MSELoss"]
-    assert losses[1].beta == 2
+    assert losses[1].alpha == 1.0
 
     default = build_losses(None)
     assert len(default) == 1 and type(default[0]).__name__ == "MSELoss"

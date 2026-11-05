@@ -36,7 +36,7 @@ subclass per on-disk format:
 
 Batch contract
 --------------
-Every dataset returns either::
+Every windowed dataset returns either::
 
     (fields, t0)              # fields: (T_unroll, C, H, W), t0: tensor([t0])
 
@@ -49,6 +49,27 @@ which is exactly what :class:`pynop.training.lightning_model.MultiStepNOModel`
 accepts (``cond`` is forwarded to models whose ``forward`` takes a ``cond=``
 keyword). All values are already normalized in model space:
 ``(x + shift) * scale``.
+
+The classic snapshot view (:class:`SnapshotDataset`, built via
+``build_dataloaders(..., snapshot_mode=True)``) returns one frame per sample::
+
+    (field, t0)               # field: (C, H, W) — no time axis
+
+or ``(field, t0, cond)`` when the format carries a conditioning output. It is
+meant for training stages that consume individual snapshots rather than temporal
+windows; dynamics training still uses windowed data.
+
+The **random-slice view** (built via :func:`build_dataloaders` when the phase
+section carries an ``n_slices`` key) returns the same single-frame contract but
+draws frames *at random across all trajectories of the split* instead of exposing
+them in file order: each training epoch draws a fresh without-replacement subset
+of ``n_slices`` frames from the full pool (every frame in ``[min_id, max_id]`` of
+every split trajectory) via :class:`RandomSliceSampler`, and validation uses a
+fixed seeded subset of ``n_val_slices`` frames via :class:`FixedSliceSampler`. It
+maximizes the diversity of reconstruction targets for snapshot-consuming stages,
+where the classic view is too redundant: consecutive frames of one trajectory are
+nearly identical, so a few hundred trajectories saturate the variety while the full
+pool spans every trajectory *and* time step.
 
 Train/val split protocol (:func:`resolve_split_ids`)
 ----------------------------------------------------
@@ -80,11 +101,14 @@ from typing import Any, Optional, Sequence, Union
 import h5py
 import numpy as np
 import torch
-from torch.utils.data import DataLoader, Dataset
+from torch.utils.data import DataLoader, Dataset, Sampler
 from tqdm import tqdm
 
 __all__ = [
     "TemporalWindowDataset",
+    "SnapshotDataset",
+    "RandomSliceSampler",
+    "FixedSliceSampler",
     "PDEBenchDataSet",
     "CustomDataset",
     "Ayz2Dataset",
@@ -1114,6 +1138,200 @@ class npyPDEDataset(TemporalWindowDataset):
 
 
 # ---------------------------------------------------------------------------
+# Classic snapshot view (one frame per sample — no temporal windowing)
+# ---------------------------------------------------------------------------
+
+
+class SnapshotDataset(Dataset):
+    """Classic (non-windowed) snapshot view of a :class:`TemporalWindowDataset`.
+
+    Wraps a windowed dataset built with ``T_unroll=1`` so that each item is a single
+    frame instead of a one-frame window::
+
+        (field, t0)              # field: (C, H, W), t0: tensor([t])
+        (field, t0, cond)        # when the format carries a conditioning output
+
+    This is the "classic" dataloader for training stages that consume individual
+    snapshots rather than temporal windows, where every field is an independent
+    reconstruction target and no time context is needed. Dynamics training still
+    requires windowed data.
+
+    All other attributes are delegated to the wrapped dataset (``sample_ids``,
+    ``sample_lengths``, ``path``, :meth:`TemporalWindowDataset.load_trajectory`, ...),
+    so bookkeeping code that inspects ``loader.dataset.sample_ids`` keeps working.
+
+    Args:
+        base: A :class:`TemporalWindowDataset` instance with ``T_unroll == 1`` (build it
+            with ``T_unroll=1, step=1``; the phase's ``min_id``/``max_id`` time range is
+            applied by the wrapped dataset as usual).
+
+    Raises:
+        TypeError: If ``base`` is not a :class:`TemporalWindowDataset`.
+        ValueError: If ``base.T_unroll != 1``.
+    """
+
+    def __init__(self, base: "TemporalWindowDataset") -> None:
+        if not isinstance(base, TemporalWindowDataset):
+            raise TypeError(f"SnapshotDataset wraps a TemporalWindowDataset, got {type(base).__name__}.")
+        if base.T_unroll != 1:
+            raise ValueError(f"SnapshotDataset requires a base dataset with T_unroll=1 (got {base.T_unroll}).")
+        self.base = base
+
+    def __len__(self) -> int:
+        """Number of frames — one sample per frame in ``[min_id, max_id]``."""
+        return len(self.base)
+
+    def __getitem__(self, idx: int):
+        """Return one normalized single frame.
+
+        Args:
+            idx: Frame index into the wrapped dataset's window list (one entry per frame).
+
+        Returns:
+            ``(field [C, H, W], t0)`` or ``(field, t0, cond)`` — float32 tensors in model space.
+        """
+        item = self.base[idx]
+        fields = item[0]  # (T_unroll=1, C, H, W) per-sample tensor
+        if fields.ndim != 4 or fields.shape[0] != 1:
+            raise ValueError(f"SnapshotDataset expects one-frame windows (1, C, H, W), got {tuple(fields.shape)}.")
+        return (fields[0],) + tuple(item[1:])
+
+    def __getattr__(self, name: str):
+        """Delegate attribute access to the wrapped dataset.
+
+        Only invoked when normal lookup fails; ``base`` is set in :meth:`__init__` so no
+        recursion can occur. This keeps ``sample_ids``, ``load_trajectory`` and friends
+        available on the view without re-implementing them per format. During unpickling,
+        probes such as ``hasattr(inst, "__setstate__")`` arrive before the state is
+        restored — raise ``AttributeError`` (not ``KeyError``) in that window so pickle
+        falls back to a plain ``__dict__`` update and the DataLoader worker processes can
+        unpickle the dataset.
+        """
+        base = self.__dict__.get("base")
+        if base is None:
+            raise AttributeError(name)
+        return getattr(base, name)
+
+
+# ---------------------------------------------------------------------------
+# Random-slice sampling (diverse snapshot draws across all trajectories)
+# ---------------------------------------------------------------------------
+
+
+def _draw_slice_indices(pool_size: int, n_slices: int, rng: random.Random) -> list:
+    """Draw ``n_slices`` pool indices without replacement (recycling if needed).
+
+    Args:
+        pool_size: Number of available slices in the pool (must be >= 1).
+        n_slices: Number of indices to draw (>= 1). When it exceeds ``pool_size``
+            the shuffled pool is recycled, so duplicates only occur across cycles.
+        rng: Seeded RNG used for the shuffle (determinism is the caller's job).
+
+    Returns:
+        List of ``n_slices`` integer indices into ``range(pool_size)`` — all distinct
+        when ``n_slices <= pool_size``.
+    """
+    perm = list(range(pool_size))
+    rng.shuffle(perm)
+    if n_slices <= pool_size:
+        return perm[:n_slices]
+    return [perm[i % pool_size] for i in range(n_slices)]
+
+
+class RandomSliceSampler(Sampler[int]):
+    """Per-epoch resampled slice sampler without replacement (training).
+
+    Each pass over the DataLoader — each :meth:`__iter__` call, i.e. each epoch —
+    draws a fresh random subset of ``n_slices`` **distinct** indices from the full
+    slice pool: maximum diversity per epoch and no duplicate frame within an epoch.
+    If ``n_slices`` exceeds the pool size the shuffled pool is recycled until enough
+    indices are produced (duplicates only across cycles).
+
+    The draw sequence is deterministic given ``seed``: the draw of epoch *e* uses a
+    fresh RNG seeded with ``(seed, e)``, so two samplers built with the same seed
+    produce identical sequences and runs are reproducible. Resuming training restarts
+    the draw sequence at epoch 0 (the sampler does not persist its counter) — harmless
+    for random data, but worth knowing when comparing logs across a resume.
+
+    The sampler iterates in the main process (standard PyTorch behavior), so the
+    per-epoch reshuffle works correctly with ``num_workers > 0``: workers only fetch
+    items by index and never see the sampling state.
+
+    Args:
+        data_source: Dataset whose indices are drawn — typically a snapshot view of a
+            windowed dataset built with ``T_unroll=1, step=1`` (e.g.
+            :class:`SnapshotDataset`), so one pool entry per frame in range.
+        n_slices: Number of slices per epoch (>= 1).
+        seed: Seed for the draw sequence.
+
+    Raises:
+        ValueError: If ``n_slices`` < 1 or the data source is empty.
+    """
+
+    def __init__(self, data_source: Dataset, n_slices: int, seed: int = 0) -> None:
+        self.data_source = data_source
+        if int(n_slices) < 1:
+            raise ValueError(f"n_slices must be >= 1, got {n_slices}.")
+        if len(data_source) == 0:
+            raise ValueError("RandomSliceSampler: the slice pool is empty (no frames in [min_id, max_id]).")
+        self.n_slices = int(n_slices)
+        self.seed = int(seed)
+        self._epoch = 0
+
+    def __len__(self) -> int:
+        """Number of slices per epoch."""
+        return self.n_slices
+
+    def _draw(self, epoch: int) -> list:
+        """Deterministic without-replacement draw for one epoch (see class docstring)."""
+        rng = random.Random(f"{self.seed}:{epoch}")  # str seed: stable across runs/platforms
+        return _draw_slice_indices(len(self.data_source), self.n_slices, rng)
+
+    def __iter__(self):
+        """Yield this epoch's slice indices (a fresh draw on every call)."""
+        indices = self._draw(self._epoch)
+        self._epoch += 1
+        return iter(indices)
+
+
+class FixedSliceSampler(Sampler[int]):
+    """Deterministic fixed-subset slice sampler (validation).
+
+    Yields the **same** seeded subset of ``n_slices`` pool indices on every pass, so
+    validation metrics are computed over identical frames across epochs (comparable
+    curves) and across runs with the same seed. If ``n_slices`` exceeds the pool size
+    the shuffled pool is recycled.
+
+    Args:
+        data_source: Dataset whose indices are drawn (see :class:`RandomSliceSampler`).
+        n_slices: Number of validation slices per epoch (>= 1).
+        seed: Seed for the subset draw.
+
+    Raises:
+        ValueError: If ``n_slices`` < 1 or the data source is empty.
+    """
+
+    def __init__(self, data_source: Dataset, n_slices: int, seed: int = 0) -> None:
+        self.data_source = data_source
+        if int(n_slices) < 1:
+            raise ValueError(f"n_slices must be >= 1, got {n_slices}.")
+        if len(data_source) == 0:
+            raise ValueError("FixedSliceSampler: the slice pool is empty (no frames in [min_id, max_id]).")
+        self.n_slices = int(n_slices)
+        self.seed = int(seed)
+        rng = random.Random(f"{self.seed}:val")
+        self._indices = _draw_slice_indices(len(data_source), self.n_slices, rng)
+
+    def __len__(self) -> int:
+        """Number of validation slices per epoch."""
+        return self.n_slices
+
+    def __iter__(self):
+        """Yield the fixed subset (identical on every call)."""
+        return iter(self._indices)
+
+
+# ---------------------------------------------------------------------------
 # Registry + unified split protocol
 # ---------------------------------------------------------------------------
 
@@ -1357,7 +1575,9 @@ def _instantiate_dataset(cls: type, ds_type: str, split_info: dict, ds_cfg: dict
     return cls(split_info["path"], **kwargs)
 
 
-def build_dataloaders(ds_cfg: dict, phase_cfg: dict, input_steps: int) -> tuple:
+def build_dataloaders(
+    ds_cfg: dict, phase_cfg: dict, input_steps: int, snapshot_mode: Optional[bool] = None
+) -> tuple:
     """Build train/val :class:`DataLoader` pairs for any supported dataset type.
 
     Shared by the training driver (and reused conceptually by evaluation): it
@@ -1366,6 +1586,20 @@ def build_dataloaders(ds_cfg: dict, phase_cfg: dict, input_steps: int) -> tuple:
     shuffled, val pinned when a GPU is available). The window length is
     derived as ``max_AR_steps + input_steps + 1``.
 
+    Data mode resolution (in priority order):
+
+    1. **Random slices** — the phase section carries an ``n_slices`` key: each
+       training epoch draws a fresh without-replacement subset of ``n_slices``
+       frames from the full pool of all frames in ``[min_id, max_id]`` across all
+       split trajectories (:class:`RandomSliceSampler`); validation uses a fixed
+       seeded subset of ``n_val_slices`` frames (default: ``n_slices``, via
+       :class:`FixedSliceSampler`). The phase's ``n_samples`` — when present —
+       still caps the trajectory pool through the unified split protocol; when
+       absent, **all** trajectories of the split are used.
+    2. **Classic snapshots** (legacy) — ``snapshot_mode=True``: every frame in
+       range is exposed in file order (:class:`SnapshotDataset`).
+    3. **Windowed** — the default for dynamics / autoregressive stages.
+
     Args:
         ds_cfg: The ``"dataset"`` section of the training config. Requires
             ``type``, ``path`` and ``batch_size``; optional keys are
@@ -1373,13 +1607,19 @@ def build_dataloaders(ds_cfg: dict, phase_cfg: dict, input_steps: int) -> tuple:
             ``val_path``, ``split_ratio``, ``random_seed`` plus the native-split
             keys documented in :func:`resolve_split_ids` and format extras
             (``fields_list`` for TheWell, ``coefficients`` for ayz2).
-        phase_cfg: The selected phase section (provides ``delta_ts``,
-            ``min_id``, ``max_id``, ``n_samples``, ``max_AR_steps``; an
-            optional per-phase ``split_ratio`` override).
+        phase_cfg: The selected phase section. Windowed mode reads ``delta_ts``,
+            ``min_id``, ``max_id``, ``n_samples``, ``max_AR_steps``; slice mode
+            reads ``n_slices`` (required), optional ``n_val_slices``, and the same
+            time-range / pool keys; an optional per-phase ``split_ratio`` override.
         input_steps: Number of past slices given to the network.
+        snapshot_mode: Legacy explicit flag for classic-snapshot dataloaders
+            (every frame in range, file order). Ignored when the phase section
+            carries ``n_slices`` (slice mode wins); ``None``/False = windowed.
 
     Returns:
-        Tuple ``(train_loader, val_loader, window_size)``.
+        Tuple ``(train_loader, val_loader, window_size)`` — with ``window_size=1``
+        in snapshot / slice modes. In slice mode ``len(train_loader)`` is the
+        number of batches per epoch (``ceil(n_slices / batch_size)``).
 
     Raises:
         KeyError / ValueError: On missing required keys or unknown types (see
@@ -1392,17 +1632,30 @@ def build_dataloaders(ds_cfg: dict, phase_cfg: dict, input_steps: int) -> tuple:
     if "batch_size" not in ds_cfg:
         raise KeyError('The "dataset" section requires a "batch_size".')
 
-    window_size = int(phase_cfg["max_AR_steps"]) + input_steps + 1
-    delta_ts = phase_cfg.get("delta_ts")
     min_id = int(phase_cfg.get("min_id", 0))
     max_id = phase_cfg.get("max_id")
+
+    n_slices_cfg = phase_cfg.get("n_slices")
+    if n_slices_cfg is not None:
+        mode = "slices"
+    elif snapshot_mode:
+        mode = "snapshot"
+    else:
+        mode = "windowed"
 
     info = resolve_split_ids(ds_cfg, phase_cfg)
     train_info, val_info = info["train"], info["val"]
 
-    common = dict(
-        T_unroll=window_size,
-        step=int(delta_ts) if delta_ts is not None else None,
+    if mode in ("slices", "snapshot"):
+        # One frame per sample (no windowing / no stride).
+        window_size = 1
+        common = dict(T_unroll=1, step=1)
+    else:
+        window_size = int(phase_cfg["max_AR_steps"]) + input_steps + 1
+        delta_ts = phase_cfg.get("delta_ts")
+        common = dict(T_unroll=window_size, step=int(delta_ts) if delta_ts is not None else None)
+
+    common.update(
         load_in_ram=bool(ds_cfg.get("load_in_ram", False)),
         min_id=min_id,
         max_id=max_id,
@@ -1414,17 +1667,50 @@ def build_dataloaders(ds_cfg: dict, phase_cfg: dict, input_steps: int) -> tuple:
 
     batch_size = int(ds_cfg["batch_size"])
     num_workers = int(ds_cfg.get("num_workers", 0))
-    train_loader = DataLoader(train_set, shuffle=True, batch_size=batch_size, num_workers=num_workers)
-    val_kwargs = dict(batch_size=batch_size, num_workers=num_workers, pin_memory=torch.cuda.is_available())
-    if num_workers > 0:
-        val_kwargs["persistent_workers"] = True
-    val_loader = DataLoader(val_set, shuffle=False, **val_kwargs)
+    seed = int(ds_cfg.get("random_seed", 42))
 
-    print(
-        f"Dataset '{train_info['path'].name}' [{ds_type}] (source: {info['source']}): "
-        f"{len(train_info['ids'])} train / {len(val_info['ids'])} valid simulations, "
-        f"window_size={window_size}, stride={common['step']}, t in [{min_id}, {max_id if max_id is not None else 'end'}]"
-    )
+    if mode == "slices":
+        # Random-slice view: snapshot datasets + per-epoch resampled / fixed samplers.
+        train_set, val_set = SnapshotDataset(train_set), SnapshotDataset(val_set)
+        n_slices_train = int(n_slices_cfg)
+        n_slices_val = int(phase_cfg.get("n_val_slices", n_slices_train))
+        train_loader = DataLoader(
+            train_set,
+            batch_size=batch_size,
+            num_workers=num_workers,
+            sampler=RandomSliceSampler(train_set, n_slices=n_slices_train, seed=seed),
+        )
+        val_kwargs = dict(batch_size=batch_size, num_workers=num_workers, pin_memory=torch.cuda.is_available())
+        if num_workers > 0:
+            val_kwargs["persistent_workers"] = True
+        val_loader = DataLoader(val_set, sampler=FixedSliceSampler(val_set, n_slices=n_slices_val, seed=seed), **val_kwargs)
+    else:
+        if mode == "snapshot":
+            train_set, val_set = SnapshotDataset(train_set), SnapshotDataset(val_set)
+        train_loader = DataLoader(train_set, shuffle=True, batch_size=batch_size, num_workers=num_workers)
+        val_kwargs = dict(batch_size=batch_size, num_workers=num_workers, pin_memory=torch.cuda.is_available())
+        if num_workers > 0:
+            val_kwargs["persistent_workers"] = True
+        val_loader = DataLoader(val_set, shuffle=False, **val_kwargs)
+
+    t_range = f"t in [{min_id}, {max_id if max_id is not None else 'end'}]"
+    if mode == "slices":
+        print(
+            f"Dataset '{train_info['path'].name}' [{ds_type}] (source: {info['source']}) — SLICE mode "
+            f"(random slices per epoch): {n_slices_train} train / {n_slices_val} val slices per epoch, "
+            f"pools of {len(train_set)} / {len(val_set)} available frames, {t_range}"
+        )
+    elif mode == "snapshot":
+        print(
+            f"Dataset '{train_info['path'].name}' [{ds_type}] (source: {info['source']}) — SNAPSHOT mode "
+            f"(classic dataloader, 1 frame per sample): {len(train_set)} train / {len(val_set)} valid frames, {t_range}"
+        )
+    else:
+        print(
+            f"Dataset '{train_info['path'].name}' [{ds_type}] (source: {info['source']}): "
+            f"{len(train_info['ids'])} train / {len(val_info['ids'])} valid simulations, "
+            f"window_size={window_size}, stride={common['step']}, {t_range}"
+        )
     return train_loader, val_loader, window_size
 
 

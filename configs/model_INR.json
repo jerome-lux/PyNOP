@@ -1,0 +1,27 @@
+{
+    "name": "INR",
+    "model": "INR",
+    "params": {
+        "in_channels": 20,
+        "out_channels": 2,
+        "latent_dim": 128,
+        "num_latent": 64,
+        "encoder_mode": "window",
+        "window_grid": [8, 8],
+        "window_queries": 1,
+        "num_blocks": 4,
+        "num_heads": 4,
+        "mlp_factor": 4,
+        "activation": "GELU",
+        "dropout": 0,
+        "rmsnorm": true,
+        "dynamics_rope": true,
+        "siren_hidden_dim": 256,
+        "siren_num_layers": 4,
+        "siren_w0": 30.0,
+        "film_hidden_dim": 128,
+        "film_num_layers": 1,
+        "modulate_scale": true,
+        "modulate_shift": true
+    }
+}

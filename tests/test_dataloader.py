@@ -16,7 +16,10 @@ Covers (all on tiny synthetic files, no real data required):
   ``n_samples`` truncation, and the single-pool PDEBench protocol checked
   against a verbatim copy of the legacy algorithm (reproducibility);
 * :func:`build_dataloaders` — batch shapes per format (2-tuple vs ayz2
-  3-tuple with ``cond``), unknown-type rejection.
+  3-tuple with ``cond``), unknown-type rejection;
+* the random-slice view (:class:`RandomSliceSampler` / :class:`FixedSliceSampler`)
+  — without-replacement per-epoch draws, recycling, seed determinism, fixed val
+  subsets, and slice mode in :func:`build_dataloaders`.
 """
 
 import random
@@ -30,7 +33,10 @@ import torch
 from pynop.dataloader import (
     Ayz2Dataset,
     CustomDataset,
+    FixedSliceSampler,
     PDEBenchDataSet,
+    RandomSliceSampler,
+    SnapshotDataset,
     TheWellDataSet,
     build_dataloaders,
     get_dataset_class,
@@ -621,3 +627,217 @@ def test_build_dataloaders_custom_and_thewell(custom_h5, thewell_h5):
         input_steps=6,
     )
     assert next(iter(tl_w))[0].shape == (1, 9, 2, H, W)
+
+
+# ---------------------------------------------------------------------------
+# SnapshotDataset — classic snapshot view (one frame per sample, no windowing)
+# ---------------------------------------------------------------------------
+
+
+def test_snapshot_dataset_item_contract(pdebench_h5):
+    """Each item is a single normalized frame; values match the windowed T_unroll=1 dataset."""
+    base = PDEBenchDataSet(pdebench_h5, T_unroll=1, step=1)
+    snaps = SnapshotDataset(base)
+
+    assert len(snaps) == N_SIMS * T_STEPS  # one sample per frame
+    field, t0 = snaps[0]
+    assert field.shape == (C, H, W) and t0.shape == (1,)
+
+    # Same normalization as the underlying windowed dataset.
+    win_field, win_t0 = base[0]
+    assert torch.equal(field, win_field[0]) and torch.equal(t0, win_t0)
+
+
+def test_snapshot_dataset_time_range(pdebench_h5):
+    """min_id / max_id restrict the frame range (stride is irrelevant in snapshot mode)."""
+    snaps = SnapshotDataset(PDEBenchDataSet(pdebench_h5, T_unroll=1, step=1, min_id=4, max_id=9))
+    assert len(snaps) == N_SIMS * 5  # frames [4..8]
+
+
+def test_snapshot_dataset_delegates_attributes(pdebench_h5):
+    """sample_ids / load_trajectory are delegated to the wrapped dataset."""
+    snaps = SnapshotDataset(PDEBenchDataSet(pdebench_h5, T_unroll=1))
+    assert list(snaps.sample_ids) == [str(i) for i in range(N_SIMS)]
+    traj = snaps.load_trajectory("0")  # full trajectory, normalized
+    assert traj.shape == (T_STEPS, C, H, W)
+
+
+def test_snapshot_dataset_rejects_invalid_base(pdebench_h5):
+    with pytest.raises(ValueError, match="T_unroll=1"):
+        SnapshotDataset(PDEBenchDataSet(pdebench_h5, T_unroll=3))
+    with pytest.raises(TypeError, match="TemporalWindowDataset"):
+        SnapshotDataset(torch.nn.Linear(2, 2))
+
+
+def test_snapshot_dataset_pickling_roundtrip(pdebench_h5):
+    """DataLoader workers unpickle the dataset (state restored after __getattr__ probes)."""
+    import pickle
+
+    snaps = SnapshotDataset(PDEBenchDataSet(pdebench_h5, T_unroll=1, load_in_ram=True))
+    clone = pickle.loads(pickle.dumps(snaps))
+    assert len(clone) == len(snaps) and list(clone.sample_ids) == list(snaps.sample_ids)
+
+
+def test_build_dataloaders_snapshot_mode_pdebench(pdebench_h5):
+    """snapshot_mode: 4-D field batches, window_size=1, stride ignored (all frames in range)."""
+    tl, vl, ws = build_dataloaders(
+        {"type": "pdebench", "path": str(pdebench_h5), "batch_size": 3, "num_workers": 0, "load_in_ram": True},
+        _PHASE,  # delta_ts=6 must be ignored in snapshot mode
+        input_steps=6,
+        snapshot_mode=True,
+    )
+    assert ws == 1
+    batch = next(iter(tl))
+    assert len(batch) == 2 and batch[0].shape == (3, C, H, W) and batch[1].shape == (3, 1)
+
+    # All frames in [min_id, max_id] per simulation: 7 train sims x T_STEPS.
+    n_train_sims = int(N_SIMS * 0.9)
+    assert len(tl.dataset) == n_train_sims * T_STEPS and len(vl.dataset) == (N_SIMS - n_train_sims) * T_STEPS
+
+
+def test_build_dataloaders_snapshot_mode_ayz2_cond(ayz2_train_h5, ayz2_valid_h5):
+    """snapshot_mode keeps the 3-tuple contract: cond is still returned when present."""
+    tl, vl, ws = build_dataloaders(
+        {
+            "type": "ayz2",
+            "path": str(ayz2_train_h5),
+            "val_path": str(ayz2_valid_h5),
+            "batch_size": 2,
+            "num_workers": 0,
+            "load_in_ram": True,
+        },
+        _PHASE,
+        input_steps=6,
+        snapshot_mode=True,
+    )
+    assert ws == 1
+    batch = next(iter(tl))
+    # train file: scalar coefficients -> cond (2, D=2, H, W); val file: spatial 'a' field.
+    assert len(batch) == 3 and batch[0].shape == (2, 1, H, W) and batch[2].shape == (2, 2, H, W)
+    vbatch = next(iter(vl))
+    assert vbatch[0].shape == (2, 1, H, W) and vbatch[2].shape == (2, 1, H, W)
+
+
+# ---------------------------------------------------------------------------
+# Random-slice view — per-epoch resampled / fixed samplers + slice mode
+# ---------------------------------------------------------------------------
+
+
+def test_random_slice_sampler_without_replacement(pdebench_h5):
+    """Each epoch draws n_slices DISTINCT pool indices; fresh draw every epoch."""
+    snaps = SnapshotDataset(PDEBenchDataSet(pdebench_h5, T_unroll=1, step=1, min_id=2, max_id=20))
+    assert len(snaps) == N_SIMS * 18  # frames [2..19]
+
+    sampler = RandomSliceSampler(snaps, n_slices=50, seed=7)
+    assert len(sampler) == 50
+    epoch0 = list(iter(sampler))
+    epoch1 = list(iter(sampler))
+    assert all(0 <= i < len(snaps) for i in epoch0)
+    assert len(set(epoch0)) == 50  # no duplicates within an epoch
+    assert set(epoch0) != set(epoch1)  # fresh draw each epoch
+
+
+def test_random_slice_sampler_deterministic_and_recycling(pdebench_h5):
+    """Same seed -> identical sequences; n_slices > pool recycles the full pool."""
+    snaps = SnapshotDataset(PDEBenchDataSet(pdebench_h5, T_unroll=1, step=1, min_id=0, max_id=3))
+    assert len(snaps) == N_SIMS * 3
+
+    a = RandomSliceSampler(snaps, n_slices=40, seed=3)
+    b = RandomSliceSampler(snaps, n_slices=40, seed=3)
+    draw_a, draw_b = list(iter(a)), list(iter(b))
+    assert draw_a == draw_b  # deterministic per (seed, epoch)
+    assert len(draw_a) == 40 and set(draw_a) == set(range(len(snaps)))  # full pool covered
+
+    c = RandomSliceSampler(snaps, n_slices=40, seed=4)
+    assert list(iter(c)) != draw_a  # different seed -> different draw
+
+
+def test_fixed_slice_sampler_stable_and_seeded(pdebench_h5):
+    """Val subset is identical on every pass and reproducible from the seed."""
+    snaps = SnapshotDataset(PDEBenchDataSet(pdebench_h5, T_unroll=1, step=1))
+    s1 = FixedSliceSampler(snaps, n_slices=30, seed=11)
+    assert len(s1) == 30
+    first = list(iter(s1))
+    assert list(iter(s1)) == first  # stable across passes (comparable val curves)
+
+    s2 = FixedSliceSampler(snaps, n_slices=30, seed=11)
+    assert list(iter(s2)) == first  # reproducible from the seed
+    s3 = FixedSliceSampler(snaps, n_slices=30, seed=12)
+    assert list(iter(s3)) != first
+
+
+def test_slice_sampler_invalid_args(pdebench_h5):
+    """n_slices < 1 and empty pools raise explicit errors."""
+    snaps = SnapshotDataset(PDEBenchDataSet(pdebench_h5, T_unroll=1, step=1))
+    with pytest.raises(ValueError, match="n_slices"):
+        RandomSliceSampler(snaps, n_slices=0)
+    with pytest.raises(ValueError, match="n_slices"):
+        FixedSliceSampler(snaps, n_slices=-2)
+
+    empty = SnapshotDataset(PDEBenchDataSet(pdebench_h5, T_unroll=1, step=1, min_id=99))  # no frames in range
+    assert len(empty) == 0
+    with pytest.raises(ValueError, match="empty"):
+        RandomSliceSampler(empty, n_slices=4)
+    with pytest.raises(ValueError, match="empty"):
+        FixedSliceSampler(empty, n_slices=4)
+
+
+def test_build_dataloaders_slice_mode_pdebench(pdebench_h5):
+    """n_slices in the phase section selects slice mode: 4-D batches, window_size=1."""
+    tl, vl, ws = build_dataloaders(
+        {"type": "pdebench", "path": str(pdebench_h5), "batch_size": 4, "num_workers": 0, "load_in_ram": True},
+        {"n_slices": 20, "n_val_slices": 8, "min_id": 1, "max_id": 10, "n_samples": 8},
+        input_steps=6,
+    )
+    assert ws == 1
+    assert len(tl) == 5 and len(vl) == 2  # ceil(20/4), ceil(8/4) batches per epoch
+
+    batch = next(iter(tl))
+    assert len(batch) == 2 and batch[0].shape == (4, C, H, W) and batch[1].shape == (4, 1)
+    # t0 within [min_id, max_id).
+    assert batch[1].min() >= 1 and batch[1].max() < 10
+
+    # n_slices takes precedence over the legacy snapshot_mode flag.
+    tl2, _, _ = build_dataloaders(
+        {"type": "pdebench", "path": str(pdebench_h5), "batch_size": 4, "num_workers": 0, "load_in_ram": True},
+        {"n_slices": 16, "min_id": 0, "max_id": None, "n_samples": 8},
+        input_steps=6,
+        snapshot_mode=True,
+    )
+    assert len(tl2) == 4
+
+
+def test_build_dataloaders_slice_mode_val_stable_and_distinct(pdebench_h5):
+    """Val yields the identical fixed subset on every pass; train draws are distinct per epoch."""
+    ds_cfg = {"type": "pdebench", "path": str(pdebench_h5), "batch_size": 4, "num_workers": 0, "load_in_ram": True}
+    phase = {"n_slices": 24, "n_val_slices": 12, "min_id": 0, "max_id": None, "n_samples": 8}
+
+    tl, vl, _ = build_dataloaders(ds_cfg, dict(phase), input_steps=6)
+    assert isinstance(tl.sampler, RandomSliceSampler) and isinstance(vl.sampler, FixedSliceSampler)
+
+    # Val: the same fixed subset of pool indices on every pass.
+    v0, v1 = list(iter(vl.sampler)), list(iter(vl.sampler))
+    assert v0 == v1 and len(set(v0)) == 12
+
+    # Train: a fresh without-replacement draw each epoch (exact index sequences).
+    t0, t1 = list(iter(tl.sampler)), list(iter(tl.sampler))
+    assert len(set(t0)) == 24 and set(t0) != set(t1)
+
+
+def test_build_dataloaders_slice_mode_ayz2_cond(ayz2_train_h5, ayz2_valid_h5):
+    """Slice mode keeps the 3-tuple contract: cond is still returned when present."""
+    tl, vl, ws = build_dataloaders(
+        {
+            "type": "ayz2",
+            "path": str(ayz2_train_h5),
+            "val_path": str(ayz2_valid_h5),
+            "batch_size": 2,
+            "num_workers": 0,
+            "load_in_ram": True,
+        },
+        {"n_slices": 10, "n_val_slices": 4, "min_id": 0, "max_id": None},
+        input_steps=6,
+    )
+    assert ws == 1 and len(tl) == 5 and len(vl) == 2
+    batch = next(iter(tl))
+    assert len(batch) == 3 and batch[0].shape == (2, 1, H, W) and batch[2].shape == (2, 2, H, W)

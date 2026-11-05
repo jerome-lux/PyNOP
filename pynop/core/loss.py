@@ -299,34 +299,138 @@ class MaskedSpectralLoss(nn.Module):
 
 
 class SpectralLoss(nn.Module):
-    def __init__(self, beta=1.0, alpha=2.0):
+    """Frequency-domain loss with target-power-spectrum ("whitened") weights.
+
+    Computes ``mean_k [ w(k) * |P_pred(k) - P_target(k)|^alpha ]`` over the 2D
+    real FFT of channels-first fields, where each Fourier mode is weighted by
+    the inverse of the target's power spectrum at that mode:
+
+        w(k) = (1 / (P_target(k) + eps)) / mean_k(1 / (P_target(k) + eps))
+
+    This makes every frequency band contribute proportionally to its *relative*
+    energy deficit rather than its absolute error. Without this normalization,
+    high-frequency modes — whose power is typically P(k) << 1 in smooth PDE
+    fields — would receive a vanishing penalty and be effectively ignored by a
+    plain spectral MSE.
+
+    Args:
+        alpha: Exponent on the spectral magnitude error — 1 for MAE-like,
+            2 for MSE-like behavior in Fourier space (default: 2).
+        eps: Numerical stability floor added to the target power before
+            inversion (default: 1e-8).
+        radial: If True, pool the target power spectrum into ``n_bins``
+            concentric rings by |k| and use each ring's mean as the weight of
+            all modes in it. Assumes isotropic fields (Navier-Stokes,
+            reaction-diffusion) and gives a much more stable estimator at
+            small batch sizes (default: False).
+        n_bins: Number of radial bins used when ``radial=True`` (default: 32).
+        detach_weights: If True, the power spectrum is detached before the
+            weights are computed so no gradient flows through the weighting
+            path — the weights act as data-dependent constants (default: True).
+
+    Inputs must be channels-first ``(B, C, H, W)``.
+    """
+
+    def __init__(
+        self,
+        alpha: float = 2.0,  # 1 -> MAE-like, 2 -> MSE-like in Fourier space
+        eps: float = 1e-8,  # numerical stability floor for the weight inversion
+        radial: bool = False,  # pool target power into radial rings (isotropy assumption)
+        n_bins: int = 32,  # number of bins for the radial averaging
+        detach_weights: bool = True,  # do not backprop through the weights
+    ):
         super().__init__()
-        self.beta = beta  # if beta > 1, it penalizes high frequencies
-        self.alpha = alpha  # 1-> MAE, 2-> MSE
+        self.alpha = alpha
+        self.eps = eps
+        self.radial = radial
+        self.n_bins = n_bins
+        self.detach_weights = detach_weights
 
-    def forward(self, pred, target):
-        # input shape: B, C, H, W
+    def _radial_average(self, power: torch.Tensor, k_mag: torch.Tensor) -> torch.Tensor:
+        """Replace each power value by the mean of its radial ring.
 
-        # Fast Fourier Transform (Real 2D)
-        # Shape: [batch, channel, height, width_freq]
+        Pools all modes at the same frequency magnitude |k| into one of
+        ``n_bins`` concentric rings and broadcasts the per-ring mean back to
+        every grid point, yielding a rotation-invariant, lower-variance
+        estimate of the spectral content.
+
+        Args:
+            power: Target power spectrum averaged over batch and channel,
+                shape ``(H, W // 2 + 1)``.
+            k_mag: Frequency magnitude at each FFT grid point, same shape as
+                ``power``.
+
+        Returns:
+            Tensor of the same shape as ``power`` where every entry is
+            replaced by its ring mean.
+        """
+        k_max = k_mag.max().clamp(min=self.eps)
+        # Radial bin index for each frequency point
+        bins = (k_mag / k_max * (self.n_bins - 1)).long().clamp(0, self.n_bins - 1)
+        bins_flat = bins.flatten()
+        power_flat = power.flatten()
+
+        radial_sum = torch.zeros(self.n_bins, device=power.device, dtype=power.dtype)
+        counts = torch.zeros(self.n_bins, device=power.device, dtype=power.dtype)
+        radial_sum.scatter_add_(0, bins_flat, power_flat)
+        counts.scatter_add_(0, bins_flat, torch.ones_like(power_flat))
+
+        # Mean power per ring, broadcast back to the 2D grid
+        radial_avg = radial_sum / counts.clamp(min=1.0)
+        return radial_avg[bins]  # [H, W//2+1]
+
+    def forward(self, pred: torch.Tensor, target: torch.Tensor) -> torch.Tensor:
+        """Compute the whitened spectral loss between prediction and target.
+
+        Args:
+            pred: Predicted field, shape ``(B, C, H, W)``.
+            target: Ground-truth field, same shape as ``pred``.
+
+        Returns:
+            Scalar loss: mean over batch, channel and frequency of
+            ``weight(k) * |P_pred(k) - P_target(k)|^alpha`` with unit-mean
+            weights derived from the target power spectrum.
+        """
+        # pred, target : [B, C, H, W]
+
         pred_fft = torch.fft.rfftn(pred, dim=(-2, -1), norm="ortho")
         target_fft = torch.fft.rfftn(target, dim=(-2, -1), norm="ortho")
 
-        # Compute frequency coordinates
-        h, w = pred.shape[-2], pred.shape[-1]
-        freq_y = torch.fft.fftfreq(h, device=pred.device).abs().reshape(-1, 1)
-        freq_x = torch.fft.rfftfreq(w, device=pred.device).reshape(1, -1)
+        # ── Target power spectrum ─────────────────────────────────────────
+        # Averaged over B and C for a stable estimator -> [H, W//2+1].
+        # The weight depends on the typical frequency content of the
+        # dataset/batch, not on any individual sample.
+        power = (target_fft.abs() ** 2).mean(dim=(0, 1))
 
-        # Magnitude of frequency vector (distance from origin)
-        k_mag = torch.sqrt(freq_x**2 + freq_y**2)
-        weight = 1.0 + (k_mag * 2) ** self.beta
+        if self.detach_weights:
+            power = power.detach()
 
-        # Weighted error in frequency domain
-        diff_fft = torch.abs(pred_fft - target_fft)  # / (torch.abs(target_fft) + self.eps)
+        # ── Radial averaging (optional) ───────────────────────────────────
+        # For isotropic fields (NS, reaction-diffusion), the power spectrum
+        # should depend only on |k|, not on direction. Pooling all modes at
+        # equal |k| gives a much more robust estimator, especially at small
+        # batch sizes.
+        if self.radial:
+            h, w = pred.shape[-2], pred.shape[-1]
+            freq_y = torch.fft.fftfreq(h, device=pred.device).reshape(-1, 1)
+            freq_x = torch.fft.rfftfreq(w, device=pred.device).reshape(1, -1)
+            k_mag = torch.sqrt(freq_x**2 + freq_y**2)  # [H, W//2+1]
+            power = self._radial_average(power, k_mag)
 
-        spec_loss = torch.mean(weight * (diff_fft**self.alpha))
+        # ── Whitened weights: 1 / P(k) ────────────────────────────────────
+        # Each frequency band contributes proportionally to its energy
+        # deficit, not its absolute energy. Without this normalization, high
+        # frequencies (P(k) << 1) would receive a penalty of ~0, as if they
+        # did not exist.
+        weight = 1.0 / (power + self.eps)
 
-        return spec_loss
+        # Normalize so the loss magnitude stays stable regardless of eps or
+        # the batch power distribution.
+        weight = weight / weight.mean()  # [H, W//2+1]
+
+        # ── Weighted error ────────────────────────────────────────────────
+        diff = torch.abs(pred_fft - target_fft)  # [B, C, H, W//2+1]
+        return (weight * diff.pow(self.alpha)).mean()
 
 
 class StructureLoss(nn.Module):

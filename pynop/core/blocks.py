@@ -890,20 +890,162 @@ class MLPBlock(nn.Module):
         return self.mlp(x)
 
 
-class SirenBlock(nn.Module):
-    def __init__(self, in_ch: int, out_ch: int, hidden_dim: int = 64, num_layers: int = 2, w0: float = 30.0):
-        """
-        Sinusoidal Representation Network (SIREN) block.
-        in_ch:      Number of input channels
-        out_ch:     Number of output channels
-        hidden_dim: Hidden dimension size
-        num_layers: Total number of layers including hidden layers
-        w0:         Frequency scaling factor (30.0 is standard for coordinates)
-        """
-        super().__init__()
-        self.w0 = w0
+class LatentToModulation(nn.Module):
+    """Maps a latent vector to FiLM modulation parameters for a SIREN backbone.
 
-        layers = []
+    Ported from the CORAL codebase (github.com/LouisSerrano/coral, ``coral/siren.py``,
+    itself based on github.com/EmilienDupont/coin). A single shared network produces
+    all per-layer scale/shift modulations at once; with ``num_layers=1`` it reduces to
+    a plain linear map (CORAL's default configuration).
+
+    Args:
+        latent_dim: Dimension of the input latent vector.
+        num_modulations: Total number of modulation values to produce
+            (= hidden_dim x n_hidden_layers, doubled when both scale and shift are used).
+        hidden_dim: Width of the intermediate layers (ignored when ``num_layers=1``).
+        num_layers: Number of linear layers in the modulation network. 1 = single
+            linear map; >1 adds SiLU-activated hidden layers.
+
+    Raises:
+        ValueError: If any dimension is non-positive or ``num_layers < 1``.
+    """
+
+    def __init__(
+        self,
+        latent_dim: int,
+        num_modulations: int,
+        hidden_dim: int = 128,
+        num_layers: int = 1,
+    ) -> None:
+        super().__init__()
+        if latent_dim <= 0 or num_modulations <= 0:
+            raise ValueError(f"latent_dim and num_modulations must be positive, got {latent_dim} and {num_modulations}")
+        if num_layers < 1:
+            raise ValueError(f"num_layers must be >= 1, got {num_layers}")
+
+        self.latent_dim = latent_dim
+        self.num_modulations = num_modulations
+
+        if num_layers == 1:
+            self.net = nn.Linear(latent_dim, num_modulations)
+        else:
+            layers: list[nn.Module] = [nn.Linear(latent_dim, hidden_dim), nn.SiLU()]
+            for _ in range(num_layers - 2):
+                layers += [nn.Linear(hidden_dim, hidden_dim), nn.SiLU()]
+            layers.append(nn.Linear(hidden_dim, num_modulations))
+            self.net = nn.Sequential(*layers)
+
+    def forward(self, latent: torch.Tensor) -> torch.Tensor:
+        """Evaluate the modulation network.
+
+        Args:
+            latent: Latent code of shape (B, latent_dim).
+
+        Returns:
+            Modulation vector of shape (B, num_modulations), laid out as
+            [scales of all hidden layers | shifts of all hidden layers] when both are used.
+        """
+        return self.net(latent)
+
+
+class SirenBlock(nn.Module):
+    """Sinusoidal Representation Network (SIREN) block with optional FiLM modulation.
+
+    Backbone (Sitzmann et al., 2020, "Implicit Neural Representations with Periodic
+    Activation Functions"): ``num_layers`` Linear -> sin(w0 . x) units followed by a
+    final linear projection without activation, i.e. ``num_layers + 1`` linear layers:
+
+        [in -> h, sin] x num_layers  +  [h -> out]
+
+    Weight initialization follows the reference scheme (official implementation
+    vsitzmann/siren and CORAL): first layer U(-1/n_in, 1/n_in), every other layer —
+    including the final projection — U(-sqrt(6/n_in)/w0, sqrt(6/n_in)/w0), which keeps
+    each sine argument small enough to preserve variance across depth. Biases are zero
+    (the network is an odd function of its input at init).
+
+    Modulation (CORAL ``ModulatedSiren``): when ``latent_dim`` is set, a shared
+    :class:`LatentToModulation` network maps a per-sample latent vector to FiLM
+    parameters for every hidden layer:
+
+        h_l = sin(w0 * (gamma_l(z) . (W_l h_{l-1} + b_l) + beta_l(z)))
+
+    Scales are parameterized as ``raw + 1`` (zero-centered, so a zero latent yields an
+    approximately identity modulation); the final layer is never modulated. The
+    modulation vector layout is [scales of all hidden layers | shifts of all hidden
+    layers]. With ``latent_dim=None`` the block is exactly the unmodulated SIREN above
+    and its state dict is compatible with previous versions of this class.
+
+    **Local modulation** (``modulation="local"``, Perceiver-style decoding): instead of
+    one global code per sample, M latent tokens ``(B, M, d)`` are passed at forward time.
+    For each query point ``x_q`` a single cross-attention over the tokens extracts a local
+    code ``c(x_q) = CrossAttn(Q=PE(x_q), K=tokens+token_pe, V=tokens+token_pe)``, and the
+    same :class:`LatentToModulation` network (input dim d) maps it to per-layer scale/shift
+    vectors — so the modulations become position-dependent ``gamma_l(x_q)``, ``beta_l(x_q)``.
+    This lifts the capacity ceiling of global FiLM, where only K = hidden_dim x
+    n_modulated_layers x {scale, shift} values vary per sample regardless of code size:
+    here the full M*d code shapes a spatially varying modulation field. The cross-attention
+    is computed once per query point (not per SIREN layer), so its cost is O(M*d) per point
+    plus one O(M*d^2) K/V projection pass per sample, independent of the SIREN size.
+
+    Args:
+        in_ch: Number of input channels.
+        out_ch: Number of output channels.
+        hidden_dim: Hidden dimension size.
+        num_layers: Number of Linear -> sin units (total linear layers = num_layers + 1).
+        w0: Frequency scaling factor for sine activations (30.0 standard).
+        latent_dim: If set, enables FiLM modulation from a per-sample latent vector of
+            this size; otherwise the block is unmodulated. Ignored when
+            ``modulation="local"`` (the code dimension is then ``token_dim``).
+        modulate_scale: Modulate with per-neuron scales gamma_l(z) (FiLM "gamma").
+        modulate_shift: Modulate with per-neuron shifts beta_l(z) (FiLM "beta").
+        film_hidden_dim: Hidden width of the modulation network.
+        film_num_layers: Number of linear layers in the modulation network
+            (1 = plain linear map, CORAL's default).
+        modulation: "global" (default — one modulation vector per sample, broadcast over
+            all query points; the CORAL design) or "local" (Perceiver-style decoding: for
+            each query point a single cross-attention over M latent tokens extracts a local
+            code c(x_q), and the FiLM modulations become position-dependent functions of x_q).
+        token_dim: For ``modulation="local"`` only — dimension d of each latent token.
+        num_latent_tokens: For ``modulation="local"`` only — number M of latent tokens.
+        num_heads: For ``modulation="local"`` only — attention heads of the query cross-attention.
+
+    Raises:
+        ValueError: If ``num_layers < 1``, if both modulation flags are False while a
+            modulation is enabled, on an unknown ``modulation`` value, or if local-mode
+            parameters are missing / inconsistent with ``latent_dim``.
+    """
+
+    def __init__(
+        self,
+        in_ch: int,
+        out_ch: int,
+        hidden_dim: int = 64,
+        num_layers: int = 2,
+        w0: float = 30.0,
+        latent_dim: Optional[int] = None,
+        modulate_scale: bool = True,
+        modulate_shift: bool = True,
+        film_hidden_dim: int = 128,
+        film_num_layers: int = 1,
+        modulation: str = "global",
+        token_dim: Optional[int] = None,
+        num_latent_tokens: Optional[int] = None,
+        num_heads: int = 4,
+    ):
+        super().__init__()
+        if num_layers < 1:
+            raise ValueError(f"num_layers must be >= 1, got {num_layers}")
+        if modulation not in ("global", "local"):
+            raise ValueError(f"Unknown modulation mode {modulation!r}. Use 'global' or 'local'.")
+
+        self.w0 = w0
+        self.in_ch = in_ch
+        self.hidden_dim = hidden_dim
+        self.modulate_scale = modulate_scale
+        self.modulate_shift = modulate_shift
+        self.modulation = modulation
+
+        layers: list[nn.Module] = []
 
         # First layer
         layers.append(nn.Linear(in_ch, hidden_dim))
@@ -914,39 +1056,220 @@ class SirenBlock(nn.Module):
             layers.append(nn.Linear(hidden_dim, hidden_dim))
             layers.append(Sine(w0=self.w0))
 
-        # Output projection layer
+        # Output projection layer (no activation)
         layers.append(nn.Linear(hidden_dim, out_ch))
 
         self.siren = nn.Sequential(*layers)
         self._init_siren()
 
-    def _init_siren(self):
-        """SIREN uniform initialization scheme to preserve distribution variance."""
+        # FiLM modulation (optional). The modulated layers are exactly the linear
+        # layers followed by a Sine activation (= num_layers of them); the final
+        # projection is never modulated.
+        children = list(self.siren.children())
+        self.n_modulated_layers = sum(
+            1
+            for i, m in enumerate(children)
+            if isinstance(m, nn.Linear) and i + 1 < len(children) and type(children[i + 1]) is Sine
+        )
+
+        self.modulation_net: Optional[LatentToModulation] = None
+        self.num_modulations = 0
+        if modulation == "local":
+            # --- Perceiver-style local modulation -------------------------
+            # For each query point x_q, one cross-attention over the M latent tokens
+            # extracts a local code c(x_q) in R^d; the (shared) modulation network maps
+            # that local code to per-layer scale/shift vectors. The modulations are thus
+            # position-dependent: gamma_l(x_q), beta_l(x_q). This lifts the capacity
+            # ceiling of global FiLM — where only K = hidden_dim * n_modulated_layers *
+            # {scale, shift} values vary per sample regardless of code size — because the
+            # full M*d code now shapes a spatially varying modulation field.
+            if latent_dim is not None:
+                raise ValueError("modulation='local' takes its code dimension from token_dim; latent_dim must be None")
+            if token_dim is None or num_latent_tokens is None:
+                raise ValueError("modulation='local' requires both token_dim (d) and num_latent_tokens (M)")
+            if not (modulate_scale or modulate_shift):
+                raise ValueError(
+                    "At least one of modulate_scale / modulate_shift must be True when modulation is enabled"
+                )
+
+            self.token_dim = int(token_dim)
+            self.num_latent_tokens = int(num_latent_tokens)
+            # AdaptiveFourierEmbedding pairs sin/cos per axis: out_features % (2*in_ch) == 0.
+            if self.token_dim % (2 * in_ch) != 0:
+                raise ValueError(
+                    f"token_dim ({self.token_dim}) must be divisible by 2*in_ch ({2 * in_ch}) "
+                    "for the adaptive Fourier query embedding."
+                )
+            # Query embedding: adaptive Fourier features of the raw coordinates, so the
+            # attention can select tokens as a (smooth, band-limited) function of position.
+            self.query_pe = PEBlock(in_features=in_ch, out_features=self.token_dim, method="adaptive")
+            # Learnable per-token position embedding: gives each latent grid cell a fixed
+            # spatial identity so the cross-attention is spatially selective from init.
+            self.token_pe = nn.Parameter(torch.randn(1, self.num_latent_tokens, self.token_dim) * 0.02)
+            # Single cross-attention per query point (shared across all SIREN layers).
+            self.cross_attn = Attention(in_ch=self.token_dim, out_ch=self.token_dim, num_heads=num_heads, std_ini=1e-2)
+            n_groups = 2 if (modulate_scale and modulate_shift) else 1
+            self.num_modulations = hidden_dim * self.n_modulated_layers * n_groups
+            # Same modulation network class as the global mode; input dim is d, not M*d.
+            self.modulation_net = LatentToModulation(
+                self.token_dim, self.num_modulations, film_hidden_dim, film_num_layers
+            )
+            # Small random weights + zero biases: modulations are (approximately) identity
+            # at init while the decoder stays sensitive to the code from the first step.
+            with torch.no_grad():
+                for m in self.modulation_net.net.modules():
+                    if isinstance(m, nn.Linear):
+                        nn.init.trunc_normal_(m.weight, std=1e-2)
+                        if m.bias is not None:
+                            nn.init.zeros_(m.bias)
+        elif latent_dim is not None:
+            if not (modulate_scale or modulate_shift):
+                raise ValueError("At least one of modulate_scale / modulate_shift must be True when latent_dim is set")
+            n_groups = 2 if (modulate_scale and modulate_shift) else 1
+            self.num_modulations = hidden_dim * self.n_modulated_layers * n_groups
+            self.modulation_net = LatentToModulation(latent_dim, self.num_modulations, film_hidden_dim, film_num_layers)
+
+    def _init_siren(self) -> None:
+        """Reference SIREN uniform initialization (Sitzmann et al., 2020; CORAL).
+
+        First layer: U(-1/n_in, 1/n_in). All remaining layers, including the final
+        projection: U(-sqrt(6/n_in)/w0, sqrt(6/n_in)/w0). Biases are zero.
+        """
         with torch.no_grad():
             linears = [m for m in self.siren if isinstance(m, nn.Linear)]
-            n = len(linears)
-
             for i, m in enumerate(linears):
-                if i == 0:
-                    # Map input domain properly by scaling bounds with w0
-                    m.weight.uniform_(-1.0 / m.in_features, 1.0 / m.in_features)
-                elif i < n - 1:
-                    # Calibrate variance for subsequent sine activations
-                    limit = math.sqrt(6.0 / m.in_features) / self.w0
-                    m.weight.uniform_(-limit, limit)
-                else:
-                    # Final layer standard Xavier initialization
-                    nn.init.xavier_uniform_(m.weight)
-
+                limit = 1.0 / m.in_features if i == 0 else math.sqrt(6.0 / m.in_features) / self.w0
+                m.weight.uniform_(-limit, limit)
                 if m.bias is not None:
                     nn.init.zeros_(m.bias)
 
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
+    def forward(
+        self,
+        x: torch.Tensor,
+        latent: Optional[torch.Tensor] = None,
+        tokens: Optional[torch.Tensor] = None,
+    ) -> torch.Tensor:
+        """Evaluate the (optionally modulated) SIREN network.
+
+        Args:
+            x: Input coordinates/features of shape (B, ..., in_ch). Without a latent,
+                any leading batch/spatial dimensions are allowed.
+            latent: Optional per-sample modulation code of shape (B, latent_dim);
+                requires ``latent_dim`` to be set at construction and B == x.shape[0].
+                Used by the "global" modulation mode only.
+            tokens: Optional latent tokens of shape (B, M, token_dim); required for the
+                "local" modulation mode (Perceiver-style decoding), ignored otherwise.
+
+        Returns:
+            Tensor of shape (..., out_ch) matching the leading dims of x.
+
+        Raises:
+            ValueError: If a latent is passed but the block was built unmodulated, if
+                tokens are missing for local mode / given to global mode, or if batch/
+                feature dimensions do not match.
         """
-        x: [B, ..., in_ch] - Input coordinate or feature tensor
-        Returns: [B, ..., out_ch] - Reconstructed signal representation
+        if self.modulation == "local":
+            return self._forward_local(x, tokens)
+
+        if latent is not None and self.modulation_net is None:
+            raise ValueError("latent was provided but this SirenBlock was built without modulation (latent_dim=None)")
+        if tokens is not None:
+            raise ValueError("tokens were provided but this SirenBlock uses global modulation (pass `latent` instead)")
+        if latent is None:
+            return self.siren(x)
+
+        batch = latent.shape[0]
+        if x.ndim < 2 or x.shape[-1] != self.in_ch:
+            raise ValueError(f"x must have shape (B, ..., {self.in_ch}), got {tuple(x.shape)}")
+        if x.shape[0] != batch:
+            raise ValueError(f"batch mismatch: x has B={x.shape[0]}, latent has B={batch}")
+
+        out_shape = x.shape[:-1]
+        xf = x.reshape(batch, -1, self.in_ch)  # (B, N, in_ch)
+
+        mods = self.modulation_net(latent)  # (B, num_modulations)
+        mid_idx = self.num_modulations // 2 if (self.modulate_scale and self.modulate_shift) else 0
+
+        idx = 0
+        n_done = 0
+        for module in self.siren:
+            if isinstance(module, nn.Linear):
+                xf = module(xf)
+                if n_done < self.n_modulated_layers:
+                    # Scale is zero-centered with a +1 offset so that a zero latent
+                    # yields an approximately identity modulation (CORAL convention).
+                    if self.modulate_scale:
+                        scale = mods[:, idx : idx + self.hidden_dim].unsqueeze(1) + 1.0
+                        xf = scale * xf
+                    if self.modulate_shift:
+                        shift = mods[:, mid_idx + idx : mid_idx + idx + self.hidden_dim].unsqueeze(1)
+                        xf = xf + shift
+                    idx += self.hidden_dim
+                n_done += 1
+            else:
+                xf = module(xf)
+
+        return xf.reshape(*out_shape, -1)
+
+    def _forward_local(self, x: torch.Tensor, tokens: Optional[torch.Tensor]) -> torch.Tensor:
+        """Perceiver-style local-modulation forward pass.
+
+        For each query point ``x_q`` a single cross-attention over the M latent tokens
+        extracts a local code ``c(x_q) = CrossAttn(Q=PE(x_q), K=tokens, V=tokens)``, and
+        the shared modulation network maps it to per-layer scale/shift vectors — so the
+        FiLM modulations are position-dependent: ``gamma_l(x_q)``, ``beta_l(x_q)``. The
+        cross-attention is computed once per query point (not per SIREN layer).
+
+        Args:
+            x: Query coordinates of shape (B, N, in_ch), typically flattened 2-D grid
+                coordinates in [-1, 1]^2 with N = H*W.
+            tokens: Latent tokens of shape (B, M, token_dim).
+
+        Returns:
+            Tensor of shape (B, N, out_ch).
+
+        Raises:
+            ValueError: If ``tokens`` is missing or batch/feature dimensions mismatch.
         """
-        return self.siren(x)
+        if tokens is None:
+            raise ValueError("modulation='local' requires `tokens` of shape (B, M, token_dim)")
+        B = tokens.shape[0]
+        if x.ndim < 2 or x.shape[-1] != self.in_ch:
+            raise ValueError(f"x must have shape (B, ..., {self.in_ch}), got {tuple(x.shape)}")
+        if x.shape[0] != B:
+            raise ValueError(f"batch mismatch: x has B={x.shape[0]}, tokens has B={B}")
+
+        out_shape = x.shape[:-1]
+        xf = x.reshape(B, -1, self.in_ch)  # (B, N, in_ch) raw coordinates
+
+        # Local code per query point: one cross-attention over the latent tokens.
+        q = self.query_pe(xf)  # (B, N, d) — adaptive Fourier features of the coordinates
+        k = tokens + self.token_pe  # (B, M, d) — content + fixed grid position identity
+        c = self.cross_attn(Q=q, K=k, V=k)  # (B, N, d)
+
+        mods = self.modulation_net(c)  # (B, N, num_modulations)
+        mid_idx = self.num_modulations // 2 if (self.modulate_scale and self.modulate_shift) else 0
+
+        idx = 0
+        n_done = 0
+        for module in self.siren:
+            if isinstance(module, nn.Linear):
+                xf = module(xf)
+                if n_done < self.n_modulated_layers:
+                    # Position-dependent modulations (B, N, hidden_dim); scale is
+                    # zero-centered with a +1 offset (identity at zero code).
+                    if self.modulate_scale:
+                        scale = mods[:, :, idx : idx + self.hidden_dim] + 1.0
+                        xf = scale * xf
+                    if self.modulate_shift:
+                        shift = mods[:, :, mid_idx + idx : mid_idx + idx + self.hidden_dim]
+                        xf = xf + shift
+                    idx += self.hidden_dim
+                n_done += 1
+            else:
+                xf = module(xf)
+
+        return xf.reshape(*out_shape, -1)
 
 
 class SepLITBlock(nn.Module):
@@ -3293,3 +3616,206 @@ class BlockCrossAttentionUpsampler(nn.Module):
         out = out + shortcut
 
         return out + self.mlp(self.out_norm(out))
+
+
+class CiaoSRUpsampler(nn.Module):
+    """
+    CiaoSR-style upsampler.
+
+    Chaque pixel de sortie attend sur un voisinage KxK de tokens latents,
+    avec une query enrichie d'un PE de Fourier encodant :
+      - la position relative dans la cellule latente  → précision sub-cellule
+      - la taille de la cellule (1/M1, 1/M2)          → invariance à l'échelle
+
+    Différence clé avec BlockCrossAttentionUpsampler :
+      - K*K > 1 voisins → softmax non-trivial, agrégation content-adaptive
+      - PE de position → la query sait où elle est dans la cellule
+      - output_coords optionnel → super-résolution à échelle arbitraire
+        sans réentraînement
+
+    Mémoire peak : B x H x W x K² x D flottants pour le tenseur neighbors.
+    Pour H=W=256, K=3, D=128 : ~1.2 GB → utiliser chunk_size (ex. 4096).
+    Pour H=W=64  , K=3, D=128 : ~75 MB  → pas besoin de chunking.
+    """
+
+    def __init__(
+        self,
+        latent_dim: int,
+        shortcut_dim: int,
+        num_heads: int = 4,
+        neighbor_k: int = 3,
+        n_fourier_bands: int = 16,
+        activation: Callable = nn.GELU,
+        mlp_factor: int = 4,
+        chunk_size: Optional[int] = None,
+    ):
+        super().__init__()
+        assert neighbor_k % 2 == 1, "neighbor_k doit être impair (padding symétrique)"
+        assert latent_dim % num_heads == 0
+
+        self.num_heads = num_heads
+        self.neighbor_k = neighbor_k
+        self.n_fourier_bands = n_fourier_bands
+        self.chunk_size = chunk_size
+        self.scale = (latent_dim // num_heads) ** -0.5
+
+        # PE : (rel_x, rel_y, cell_w, cell_h) × (sin + cos) × n_fourier_bands
+        pe_dim = 4 * 2 * n_fourier_bands
+
+        self.q_proj = nn.Linear(shortcut_dim + pe_dim, latent_dim)
+        self.kv_proj = nn.Linear(latent_dim, 2 * latent_dim)
+        self.out_proj = nn.Linear(latent_dim, shortcut_dim)
+        self.mlp = nn.Sequential(
+            nn.Linear(shortcut_dim, mlp_factor * shortcut_dim),
+            activation(),
+            nn.Linear(mlp_factor * shortcut_dim, shortcut_dim),
+        )
+        self.q_norm = nn.RMSNorm(shortcut_dim)
+        self.latent_norm = nn.RMSNorm(latent_dim)
+        self.out_norm = nn.RMSNorm(shortcut_dim)
+
+        # Bandes de Fourier log-espacées, fixes
+        self.register_buffer(
+            "freq_bands",
+            torch.pi * 2.0 ** torch.linspace(0, n_fourier_bands - 1, n_fourier_bands),
+        )  # [n_fourier_bands]
+
+    # ── PE ──────────────────────────────────────────────────────────────
+
+    def _fourier_pe(self, coords: torch.Tensor) -> torch.Tensor:
+        """
+        coords : [..., C]  valeurs quelconques dans [0, 1]
+        retour : [..., C * 2 * n_fourier_bands]
+        """
+        x = coords.unsqueeze(-1) * self.freq_bands  # [..., C, n_bands]
+        return torch.cat([x.sin(), x.cos()], dim=-1).flatten(-2)
+
+    # ── extraction des voisinages ────────────────────────────────────────
+
+    def _extract_patches(self, z_grid: torch.Tensor) -> torch.Tensor:
+        """
+        Retourne le patch KxK centré sur chaque cellule du latent.
+
+        z_grid  : [B, M1, M2, D]
+        retour  : [B, M1*M2, K*K, D]  — même ordre ligne-major que cell_y*M2+cell_x
+        """
+        B, M1, M2, D = z_grid.shape
+        K, pad = self.neighbor_k, self.neighbor_k // 2
+
+        z_pad = F.pad(
+            z_grid.permute(0, 3, 1, 2),  # [B, D, M1, M2]
+            (pad,) * 4,
+            mode="replicate",
+        )  # [B, D, M1+2p, M2+2p]
+
+        # [B, D*K*K, M1*M2] → [B, M1*M2, K*K, D]
+        return (
+            F.unfold(z_pad, kernel_size=K)  # [B, D*K*K, M1*M2]
+            .view(B, D, K * K, M1 * M2)
+            .permute(0, 3, 2, 1)
+            .contiguous()
+        )
+
+    # ── attention ────────────────────────────────────────────────────────
+
+    def _cross_attend(
+        self,
+        q: torch.Tensor,  # [B, Nq, D]
+        neighbors: torch.Tensor,  # [B, Nq, K*K, D]
+    ) -> torch.Tensor:
+        """Cross-attention : 1 query sur K² clés. Retourne [B, Nq, D]."""
+        B, Nq, K2, D = neighbors.shape
+        h, d = self.num_heads, D // self.num_heads
+
+        kv = self.kv_proj(neighbors)  # [B, Nq, K*K, 2D]
+        k, v = kv.chunk(2, dim=-1)  # [B, Nq, K*K, D]
+
+        # Reshape multi-têtes : [B, h, Nq, *, d]
+        q = q.view(B, Nq, h, d).permute(0, 2, 1, 3).unsqueeze(-2)  # [B, h, Nq, 1, d]
+        k = k.view(B, Nq, K2, h, d).permute(0, 3, 1, 2, 4)  # [B, h, Nq, K2, d]
+        v = v.view(B, Nq, K2, h, d).permute(0, 3, 1, 2, 4)
+
+        attn = (q @ k.transpose(-1, -2)) * self.scale  # [B, h, Nq, 1, K2]
+        attn = attn.softmax(dim=-1)
+        out = (attn @ v).squeeze(-2)  # [B, h, Nq, d]
+
+        return out.permute(0, 2, 1, 3).reshape(B, Nq, D)
+
+    # ── forward ──────────────────────────────────────────────────────────
+
+    def forward(
+        self,
+        z_grid: torch.Tensor,  # [B, M1, M2, D]
+        shortcut: torch.Tensor,  # [B, H,  W,  C]
+        output_coords: Optional[torch.Tensor] = None,  # [B, H,  W,  2] ∈ [0,1]
+    ) -> torch.Tensor:
+        """
+        output_coords : positions (x=col, y=row) normalisées dans [0,1]².
+          • None    → grille régulière à la résolution (H, W) du shortcut.
+          • Tensor  → positions arbitraires ; permet la super-résolution à
+                      n'importe quelle échelle sans réentraînement.
+        """
+        B, M1, M2, D = z_grid.shape
+        _, H, W, C = shortcut.shape
+
+        z_grid = self.latent_norm(z_grid)
+        shortcut = self.q_norm(shortcut)
+
+        # ── 1. coordonnées de sortie ────────────────────────────────────
+        if output_coords is None:
+            gy = (torch.arange(H, device=z_grid.device) + 0.5) / H
+            gx = (torch.arange(W, device=z_grid.device) + 0.5) / W
+            yy, xx = torch.meshgrid(gy, gx, indexing="ij")
+            output_coords = (
+                torch.stack([xx, yy], dim=-1).unsqueeze(0).expand(B, -1, -1, -1)  # [H, W, 2]
+            )  # [B, H, W, 2]
+
+        # ── 2. index de cellule + position relative intra-cellule ───────
+        lat_x = (output_coords[..., 0] * M2).clamp(0, M2 - 1 - 1e-6)  # [B, H, W]
+        lat_y = (output_coords[..., 1] * M1).clamp(0, M1 - 1 - 1e-6)
+        cell_x = lat_x.long()
+        cell_y = lat_y.long()
+
+        # Position relative dans [0, 1) + taille de cellule (invariance d'échelle)
+        coord4 = torch.stack(
+            [
+                lat_x - cell_x.float(),  # rel_x
+                lat_y - cell_y.float(),  # rel_y
+                torch.full_like(lat_x, 1.0 / M2),  # cell_w : encode l'échelle
+                torch.full_like(lat_y, 1.0 / M1),  # cell_h
+            ],
+            dim=-1,
+        )  # [B, H, W, 4]
+
+        # ── 3. PE + projection query ────────────────────────────────────
+        pe = self._fourier_pe(coord4)  # [B, H, W, pe_dim]
+        q = self.q_proj(torch.cat([shortcut, pe], dim=-1))  # [B, H, W, D]
+        q = q.view(B, H * W, D)  # [B, H*W, D]
+
+        # ── 4. patches K×K de tout le latent ───────────────────────────
+        patches = self._extract_patches(z_grid)  # [B, M1*M2, K*K, D]
+        flat_cell = (cell_y * M2 + cell_x).view(B, H * W)  # [B, H*W] index linéaire
+
+        # ── 5. gather + attend (chunké pour borner la mémoire) ─────────
+        chunk = self.chunk_size or (H * W)
+        b_idx = torch.arange(B, device=z_grid.device)  # [B]
+        chunks = []
+
+        for start in range(0, H * W, chunk):
+            sl = slice(start, start + chunk)
+            Nc = flat_cell[:, sl].shape[1]
+
+            # Voisinage K×K de chaque query du chunk : [B, Nc, K*K, D]
+            nb = patches[
+                b_idx[:, None].expand(B, Nc),
+                flat_cell[:, sl],
+            ]
+            chunks.append(self._cross_attend(q[:, sl], nb))  # [B, Nc, D]
+
+        out = torch.cat(chunks, dim=1).view(B, H, W, D)  # [B, H, W, D]
+
+        # ── 6. projection + résidu + MLP ───────────────────────────────
+        out = self.out_proj(out)  # [B, H, W, C]
+        out = out + shortcut
+        out = out + self.mlp(self.out_norm(out))
+        return out

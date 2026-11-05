@@ -8,3 +8,4 @@ from .transolver import *
 from .Galerkin import *
 from .SWIN import *
 from .UNO import *
+from .INR import *

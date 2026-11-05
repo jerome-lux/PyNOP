@@ -25,18 +25,20 @@ itérative, sur la branche `dev`.
 | **UNO** (U-Net Neural Operator) | `pynop/models/UNO.py` | ✅ U-Net multi-échelle avec skips first-class, fusion `"add"`/`"concat"`, bottleneck transformer global, invariance de résolution (§13) |
 | **LNO (`LatentNO`)** | `pynop/models/LNO.py` | ⚠️ Architecture correcte, mais **ne s'entraîne pas bien** — cause identifiée : *setup d'entraînement*, pas l'init (§4) |
 | **LatentGalerkin** | `pynop/models/LNO.py` | ✅ Analysé + bugs corrigés (PE, RoPE, activation) + **branche locale** ajoutée (§5, §7) |
-| **ITLNO** | `pynop/models/LNO.py` | ✅ Analysé + bugs corrigés (§6) + **branche locale** ajoutée (§7) ; **régularisation d'orthogonalité de la base annelée** — `last_kernel` mis en cache, loss ortho (hard/soft/**sampled**) à poids 0→λ_max dans le wrapper Lightning (§25) ; **revue de design** : RoPE latent par défaut (`latent_rope`), conditionnement global du générateur de base (`kernel_context`, hypernetwork-style), normalisation symétrique φ=K/d dans les deux transformées → loss ortho invariante d'échelle, λ_max recalibré 1e5 (§27) ; **simplification** : mixing point par point supprimé (param `linear_kernel` + branch generator — strictement dominé par le conditionnement global), `kernel_norm` supprimé (jauge d'échelle obsolète avec φ=K/d, poids morts prouvés), `cond_dim` = tenseur de conditionnement **concaténé à l'input** avant lifting (§28) |
+| **ITLNO** | ~~`pynop/models/LNO.py`~~ | ❌ **Supprimé (nov. 2026)** — ne s'entraînait pas bien malgré la régularisation ortho annelée + revue de design (§6, §7, §25, §27–§28) ; classe retirée de `LNO.py`, configs `model_ITLNO.json` / `training_ITLNO_ortho_sampled.json` supprimés, mécanisme ortho retiré du wrapper Lightning (les fonctions de loss restent comme utilitaires dans `core/loss.py`) |
 | **LatentTransolver** | `pynop/models/LNO.py` | ✅ Vérifié (Transolver3 correct) + nettoyage + **branche locale** ajoutée (§7) |
 | **FNO** | `pynop/models/FNO.py` | ✅ Analysé + bugs corrigés (crash forward, Tucker, invariance rés.) ; bloc aligné sur la référence + **branche locale** `FiniteDifferenceLayer` (§14) |
 | **Transolver** | `pynop/models/transolver.py` | ✅ Analysé + bugs corrigés (dispatch mode, `ln1` morte, dropout non câblé) ; **`TransolverBlockv3` réécrit = port fidèle de Transolver-3** (arXiv:2602.04940 : poids par tête, température clampée, concat des têtes), sans tiling ; 3 modes `"linear"`/`"t3"`/`"physics"` (§17) ; **re-vérifié contre l'officiel + OOM corrigé** : `out_dropout` mort et init ~43× trop petite fixés, option `use_checkpoint` (gradient checkpointing des blocs, activée en config T3) → 75 GB → ~15 GB/pas (§22) |
 | **ITNet** | `pynop/models/ITNet.py` | ⏳ À analyser |
+| **INR** (feedforward) | `pynop/models/INR.py` | ✅ **Réécrit (nov. 2026)** : encodeur `INREncoder` à 2 modes — `"window"` (downsampling MSSWINNO-style via `WindowCrossAttention`, `window_grid`×`window_queries`) ou `"perceiver"` (M queries globales apprenables) → M tokens latents × d ordonnés row-major sur grille 2-D ; dynamique = stack de `TransformerBlock` en espace token (RoPE optionnel) ; décodeur `SirenBlock` avec **modulation locale** (`modulation="local"`, style Perceiver : cross-attention par point de requête Q=PE(x_q), K/V=z + FiLM sur le code local — lève le plafond de capacité K du FiLM global §29). Invariance de résolution. **Entraînement mono-phase standard** via `MultiStepNOModel` (plus de wrapper dédié ni protocole multi-phasé) ; config unique `configs/model_INR.json`. Validé : 43 tests unitaires + smoke GPU PDEBench RD (loss ↓, eval R²=0.51 après ~126 pas). ⚠️ **Breaking** : les checkpoints INR anciens (attention Galerkin) ne se chargent plus — runs expérimentaux, acceptable |
+| ~~**CoralINR**~~ (protocole CORAL) | ~~`pynop/models/INR.py`~~ | ❌ **Supprimé (nov. 2026)** — classe `CoralINR`, wrapper `CoralINRModel`, dispatch `_is_coral_inr`, configs `model_CoralINR_*.json` retirés lors de la refonte INR mono-phase ; le protocole CORAL (arXiv:2306.07266) et ses résultats négatifs (stagnation CAVIA, §34–§39) restent documentés dans `docs/session-notes.md` |
 | **UNet** (classique) | `pynop/models/unet.py` | ✅ Réécrit : U-Net classique (non-NO) validé — 4 blocs acceptés, PatchEmbed option, bottleneck transformer (PE **ou** RoPE) (§8) |
 | **Resnet** (classique) | `pynop/models/resnet.py` | ✅ Unifiée : `block_type="basic"`/`"bottleneck"` + `bottleneck_ratio` + `se` ; `Resnetb` supprimé ; `resnet18`/`34`/`50`/`resnext50` fonctionnent (§11) |
-| **Blocs communs** | `pynop/core/blocks.py`, `pynop/core/ops.py` | Blocs Swin déplacés ici ; **`TransformerBlock` unifié** avec option RoPE (`AdaptiveRoPE2D`) (§9, §10) |
+| **Blocs communs** | `pynop/core/blocks.py`, `pynop/core/ops.py` | Blocs Swin déplacés ici ; **`TransformerBlock` unifié** avec option RoPE (`AdaptiveRoPE2D`) (§9, §10) ; **`SirenBlock` vérifié + modulation FiLM** (port CORAL, init finale alignée sur la référence SIREN) (§29) |
 | **Blocs IT** | `pynop/core/blocks.py` | ✅ `SepLITBlock`/`SepNLITBlock`/`LITBlock` vérifiés — 3 bugs corrigés (§12) ; **`IAETBlock`** (style IAE-Net) vérifié contre l'implémentation officielle — 4 bugs corrigés (§16) |
-| **Dataloaders unifiés** | `pynop/dataloader/dataloader.py` | ✅ Réécrit : classe de base `TemporalWindowDataset` (fenêtres, normalisation, RAM/disk, contrat batch `(fields, t0[, cond])`) + 5 sous-classes par format — `PDEBenchDataSet`, `CustomDataset` (data+porosity, split natif par attribut), `Ayz2Dataset` (ex-NSH5 : fichiers séparés train/val, coefficients scalaires **et** champ spatial `a` → cond toujours renvoyé si présent), `TheWellDataSet` (+indexes/+shift/scale), `npyPDEDataset` ; protocole de split unifié `resolve_split_ids` (IDs explicites → splits natifs avec `n_train_samples`/`n_val_samples` → protocole PDEBench bit-identique) + `build_dataloaders` partagé train/eval (§23) |
+| **Dataloaders unifiés** | `pynop/dataloader/dataloader.py` | ✅ Réécrit : classe de base `TemporalWindowDataset` (fenêtres, normalisation, RAM/disk, contrat batch `(fields, t0[, cond])`) + 5 sous-classes par format — `PDEBenchDataSet`, `CustomDataset` (data+porosity, split natif par attribut), `Ayz2Dataset` (ex-NSH5 : fichiers séparés train/val, coefficients scalaires **et** champ spatial `a` → cond toujours renvoyé si présent), `TheWellDataSet` (+indexes/+shift/scale), `npyPDEDataset` ; protocole de split unifié `resolve_split_ids` (IDs explicites → splits natifs avec `n_train_samples`/`n_val_samples` → protocole PDEBench bit-identique) + `build_dataloaders` partagé train/eval (§23) ; **`SnapshotDataset`** = vue « classique » d'un dataset fenêtré `T_unroll=1` : une frame par échantillon `(field [C,H,W], t0[, cond])`, pour les phases qui consomment des snapshots individuels — `build_dataloaders(..., snapshot_mode=True)` ; mode slices aléatoires via clé `n_slices` de la phase (§35). ⚠️ Utilitaires conservés sans consommateur INR après la refonte mono-phase (nov. 2026) |
 | **Training (Lightning)** | `pynop/training/lightning_model.py` | ✅ Réécrit : `predict_derivative` (sortie dérivée **ou** absolue), derivative-loss configurable, base unique `MultiStepLightningBase`, compat. tous les modèles du dépôt, `DeepONetModel` dédié ; wrappers AE/`CausalNO` supprimés (§15) |
-| **Driver CLI d'entraînement** | `pynop/training/train.py`, `configs/` | ✅ Réécrit : driver config-driven (`ModelConfig.json` + `TrainingConfig.json`, flag `--pretrain`) reproduisant le protocole 2 phases des notebooks PDEBench ; **tous les types de dataset** via `build_dataloaders` (pdebench/custom/ayz2/thewell/npy) (§18, §23) ; checkpoints `last` (chaque époque) / best (dès max pas AR atteint) ; `--resume`/`--init-from`. **Configs complètes** : un `model_<name>.json` par modèle des notebooks (10 fichiers) + 1 `training_PDEBench.json` partagé, tous validés build+forward+backward (§20) |
+| **Driver CLI d'entraînement** | `pynop/training/train.py`, `configs/` | ✅ Réécrit : driver config-driven (`ModelConfig.json` + `TrainingConfig.json`, flag `--pretrain`) reproduisant le protocole 2 phases des notebooks PDEBench ; **tous les types de dataset** via `build_dataloaders` (pdebench/custom/ayz2/thewell/npy) (§18, §23) ; checkpoints `last` (chaque époque) / best (dès max pas AR atteint) ; `--resume`/`--init-from`. **Configs complètes** : un `model_<name>.json` par modèle des notebooks (9 fichiers) + 1 `training_PDEBench.json` partagé, tous validés build+forward+backward (§20). L'INR s'entraîne comme n'importe quel modèle mono-phase (`configs/model_INR.json`) — le module dédié `train_inr.py` / flag `--phases` a été supprimé avec la refonte INR (nov. 2026) |
 | **Eval CLI + métriques** | `pynop/eval/eval.py`, `pynop/training/metrics.py` | ✅ Nouveau : évaluation d'un checkpoint par **rollout autorégressif de la trajectoire complète** (protocole notebooks PDEBench) sur des simulations **non utilisées en entraînement** ; **tous les types de dataset** — split val, ou test = `test_path` explicite (ex. TheWell `data/test/`, disjoint par construction) sinon pool inutilisé ; lecture des trajectoires via la classe du format (+ cond renvoyé aux modèles `cond=`) (§19, §23) ; métriques de champ MSE/RMSE/**nRMSE = relative L2**/MAE/max-err/**R²** + bandes spectrales radiales style PDEBench (unités d'index bin FFT), **courbes d'erreur par pas de temps** et graphiques PNG en anglais ; `eval_results_<split>.json` auto-contenu. **Déplacé dans le package `pynop/eval`** (§24) — shim déprécié à l'ancienne location |
 | **Visualisation interactive** | `pynop/eval/visualisation.py`, `notebooks/interactive_error_viz.ipynb` | ✅ Nouveau : figure plotly animée GT/Pred/Abs Error (play + scrub), **échelles de couleur indépendantes data/erreur**, chacune `"fixed"` (défaut = min/max sur tous les pas) ou `"adaptive"`, vmin/vmax explicites ; courbes RMSE/MAE/nRMSE par pas ; notebook explorateur (dropdowns sim/canal/échelles, rollouts mis en cache) — testé SwinNOx4 + PDEBench 2d_reaction_diffusion (§24) |
 | **Aim (logging)** | `pynop/training/aim_logger.py`, `pynop/training/import_logs.py` | ✅ Nouveau : `AimCallback` (métriques live → run Aim, mêmes noms/axes que le CSV) + CLI d'**import des logs CSV/TB existants** dans le même experiment pour comparer modèles anciens/nouveaux dans l'UI (`aim up --repo ~/.aim`) ; home par défaut `~/.aim` (le défaut CWD d'aim 3.x polluerait le repo git) ; **configs complètes stockées en params imbriqués** `model_config`/`training_config` (live + import, mêmes clés) (§21) |
@@ -50,51 +52,28 @@ itérative, sur la branche `dev`.
   référence (`L-I-M-I-T/LatentNeuralOperator`), `_init_weights` (std=0.0002) est une
   **méthode morte** → la référence utilise Kaiming par défaut ; l'init « petite » est instable.
   Candidats : loss relatif `LpLoss` vs MSE brut, grad clipping absent, scheduler.
-- **Défaut hautes fréquences commun à LatentGalerkin/ITLNO/LatentTransolver** (§5–§7) :
+- **Défaut hautes fréquences commun à LatentGalerkin/LatentTransolver** (§5–§7) :
   opérateur global et lisse = passe-bas structurel + rang faible `M≪N` + pas de skip → le
   remède est une **branche locale** (`FiniteDifferenceLayer`, `core/ops.py`), PAS plus de
-  passes globales. Branche ajoutée aux 3 modèles (paramètre `n_local_conv`, défaut 0).
+  passes globales. Branche ajoutée aux 2 modèles (paramètre `n_local_conv`, défaut 0).
 - PE retenu pour LatentGalerkin : `"adaptive"` (Nyquist adaptatif) ; SIREN testé sans succès (§5).
 
-### Orthogonalité de la base ITLNO — régularisation annelée (`lightning_model.py`, `core/loss.py`) (§25, §27)
-- **Protocole** : le modèle met en cache son noyau effectif dans `self.last_kernel` pendant le forward ;
-  l'attribut est **déclaré à None dans `__init__` du modèle** pour que la détection se fasse à la
-  construction du wrapper (`hasattr`) — `_ortho_enabled = (weight > 0) AND expose`, aucun check par pas.
-  Toute classe qui l'expose est compatible — pas de sous-classe Lightning dédiée (arbitrage session).
-   **Depuis §27** : `last_kernel` = base effective à **colonnes unitaires** φ=K/d, `(B, N, M)`, avec graphe —
-   la loss ortho est donc **invariante d'échelle** (le λ calibré ne dérive plus avec l'échelle du kernel).
-   Depuis §28 : sortie directe du générateur (mixing point par point et jauge row-RMS `kernel_norm` supprimés —
-   la normalisation par colonne rend la paire de transformées invariante à toute échelle globale du kernel).
-- **Poids annelé** : λ(0) = **0 exactement**, rampe linéaire λ(e) = λ_max·min(e/(W−1), 1) sur
-  `ortho_warmup_epochs` W, puis constant. Justification : la déviation Gram initiale d'une base MLP aléatoire
-  est ~O(10) — un poids fort dès l'époque 0 écraserait le signal de tâche (annelage standard des
-  régulariseurs auxiliaires). Semaine **par phase** (les époques repartent de 0 en fulltraining).
-- **Défauts** : `ortho_loss_type="soft"` avec `lambda_diag=0` — avec `transform_normalization="mode"` la
-  diagonale de la Gram effective est forcée à 1 par le `/d` du forward, seule l'orthogonalité inter-modes
-  compte ; remettre `lambda_diag=1` en mode `"glob"`. ⚠️ `hard ≠ soft(1,1)` : normalisations différentes
-  (somme sur la Gram vs moyennes séparées M / M(M−1) slots).
-- **Variante sampled** (`orthogonality_loss_sampled`, `ortho_loss_type="sampled"` + clé `ortho_n_samples`) :
-  estimate non biaisé de la Gram sur s lignes tirées aléatoirement (rescalée par N/s), coût O(s·M²) au lieu
-  d'O(N·M²) ; mêmes `lambda_diag/offdiag` que soft. Mesuré à N=16384/M=256/B=4 : forward 1,4 ms vs ~5,5 ms
-  full (s=1024), bruit relatif ~1,7 % sur la loss off-diag. ⚠️ Plancher positif irréductible
-  E[L_s] = L_full + Σ Var(Ĝ_slot) ~ M²·N/s — près de la convergence la loss sampled plafonne au-dessus de 0 ;
-  augmenter `n_samples` pour le réduire (∝ 1/√s). ⚠️ Bug corrigé : sans clamp, `n_samples > N` sous-estimait
-   la Gram par un facteur N/n_samples. Config dédiée : `configs/training_ITLNO_ortho_sampled.json`
-   (= protocole PDEBench + ortho sampled, warmup 50 époques). **λ_max recalibré à 1e5** (§27, re-vérifié §28
-   après suppression de `kernel_norm`) : mesuré à l'init via le chemin driver réel — loss de base ≈ 9.4e5 vs
-   raw off-diag sampled(s=1024) ≈ 0.13 → contribution au poids plein ~1,4 % (bande cible 1–3 %).
-- **Application** : une fois par batch dans `training_step`, sans pondération temporelle γ^k, ajouté au total
-  après `_finalize` ; loggé `ortho_loss` (pondéré) + `ortho_raw` (brut) en train, `val_ortho_loss` (brut, pas
-  dans val_loss) en validation. Modèle sans `last_kernel` → détecté à la **construction** du wrapper : warning
-  unique + `_ortho_enabled=False`, terme ignoré (aucun check par pas). Clés config :
-  `shared_params` (`ortho_loss_weight`, `ortho_warmup_epochs`, `ortho_loss_type`, `ortho_lambda_diag/offdiag`,
-  `ortho_n_samples`).
-- **Init PCA (reportée)** : `init_kernel_from_data(x, M)` dans `core/utils.py` — SVD de la matrice données
-  (lignes = N points spatiaux), retour des **M vecteurs singuliers GAUCHES** `U[:, :M]` (N, M) orthonormales ;
-  ⚠️ le snippet d'origine renvoyait `Vt[:M].T` (vecteurs DROITS, espace échantillon-canal — forme (B·C, M),
-  bug). Sert la variante à noyau explicite `K(N,M)` (« setup B ») : flag `explicit_kernel` + `grid_size`,
-  init dans `setup(stage="fit")` avec garde anti-resume (`trainer.ckpt_path`) ; coût grille 128×128, M=256 :
-  ~16,7 M params (~67 Mo), perte d'invariance de résolution.
+### Orthogonalité de base — utilitaires conservés sans consommateur (`core/loss.py`, `core/utils.py`) (nov. 2026)
+- ITLNO supprimé + **mécanisme ortho retiré du wrapper Lightning** (detection `last_kernel`, anneau λ,
+  clés config `ortho_*` — protocole complet documenté dans `docs/session-notes.md` §25–§28). Les fonctions
+  `orthogonality_loss` / `_soft` / `_sampled` (`core/loss.py`) et `init_kernel_from_data(x, M)` +
+  `gs_orthogonalization` (`core/utils.py`) sont **conservées comme utilitaires génériques** (choix utilisateur) —
+  aucun consommateur dans le repo à ce jour. Si on veut régulariser la base d'un modèle latent : re-câbler un
+  wrapper dédié en reprenant le protocole §25–§28 du journal. ⚠️ `init_kernel_from_data` renvoie les **M vecteurs
+  singuliers GAUCHES** `U[:, :M]` (N, M) orthonormales — le snippet d'origine renvoyait les vecteurs droits (bug corrigé).
+
+### SpectralLoss — réécriture « whitened » (nov. 2026)
+- **API changée** : l'ancien paramètre `beta` (accentuation fixe des hautes fréquences `1 + (2|k|)^β`) est
+  **supprimé**. Nouveau design : poids `w(k) = [1/(P_target(k)+ε)] / mean_k[...]` dérivés du spectre de puissance
+  de la cible (moyenné sur B et C, optionnellement poolé en anneaux radiaux via `radial=True` + `n_bins`) — chaque
+  bande contribue proportionnellement à son déficit énergétique relatif plutôt qu'à son énergie absolue ;
+   `alpha` = exposant (1 MAE / 2 MSE), `detach_weights=True` par défaut. Config resynchronisée (`training_PDEBench.json`) :
+   plus de clé `"beta"` — un config conservant ce paramètre crash au build (`build_losses` passe les params en kwargs).
 
 ### Convention famille IT (`pynop/core/blocks.py`) — SepLIT/SepNLIT/LIT/IAET (§12, §16)
 - Norme **channels-first** (`LayerNorm2d`), jamais channels-last sur du `(B, C, H, W)`.
@@ -104,7 +83,74 @@ itérative, sur la branche `dev`.
 - Shape des poids de mixage fréquentiel : **(out, in, m1, m2)** pour l'einsum `"bixy,oixy->boxy"`.
 - `IAETBlock` : norm spectrale complexe-safe (`ComplexLayerNorm`) après encodeur = `ln1` du
   officiel (sans elle, explosion O(5e3) à res 64) ; opère sur la **partie réelle** de l'entrée.
-  Référence officielle : `github.com/IAE-Net/iae_net` (arXiv:2203.05142).
+   Référence officielle : `github.com/IAE-Net/iae_net` (arXiv:2203.05142).
+
+### SIREN + modulation FiLM (`pynop/core/blocks.py`) (§29)
+- **Init de référence** (vsitzmann/siren officiel + CORAL) : première couche `U(±1/n_in)`,
+  **toutes les autres y compris la finale** `U(±√(6/n_in)/w0)` — l'ancienne init Xavier de la
+  couche finale (~4× plus grande) est corrigée ; biases à zéro (choix conservé, documenté).
+- Modulation = port fidèle de CORAL (`github.com/LouisSerrano/coral`, `coral/siren.py`) :
+  **un seul réseau partagé** `LatentToModulation` (pas un MLP par couche), latent **vecteur plat
+  `(B, d)`** — la réduction des M tokens inducing points se fait en amont du décodeur.
+- Contrat : `forward(x (B, *, in_ch), latent (B, d))` ; couches modulées = celles suivies d'un sin
+  (jamais la couche finale) ; scale paramétré `raw + 1` (latent nul → modulation ≈ identité),
+  layout `[scales | shifts]` ; flags `modulate_scale`/`modulate_shift`.
+- `latent_dim=None` (défaut) = bloc strictement identique à l'ancien, **state-dict compatible** ;
+  latent passé à un bloc non modulé → `ValueError`. ⚠️ Le film net pait cher : config CORAL-typique
+  (hidden 256, depth 3, latent 256) → ~75 % des params du décodeur dans le film net.
+- **Plafond de capacité FiLM global** (vérifié nov. 2026 contre la source `coral/siren.py`) : avec un
+  FiLM global, tout ce qui varie par champ = les K = hidden×n_couches_modulées×{scale,shift} valeurs de
+  modulation (ex. 256×4×2 = **2048** pour nos configs) — **indépendant de M·d**. Avec `film_num_layers=1`
+  et M·d ≥ K, l'image de la carte linéaire z→modulations est tout ℝ^K : la famille {SIREN + modulations}
+  est strictement identique quel que soit M·d → grossir le code (ex. grille 16×16) n'élargit PAS les champs
+  représentables, seulement l'organisation de l'encodeur. Le vrai levier de capacité = K (largeur/profondeur
+  du backbone). CORAL fait bien FiLM **global** sur latent **plat** (pas de M tokens chez eux) ; le repo a des
+  variantes spatiales (`ConvModulatedSiren`/`2`) via conv+interpolation bilinéaire/KNN d'une carte de
+  modulations — pas de cross-attention. **Solution A candidate (non implémentée)** : décodeur Perceiver-style
+  `c(x_q) = CrossAttn(Q=PE(x_q), K=z, V=z)` puis FiLM sur le code local c → modulation **locale** γ_l(x_q),
+  β_l(x_q) : lève le plafond K (capacité liée à M·d via le champ de modulations spatial), coût FiLM
+  4×2×256×128 ≈ 0.26 M (vs 67 M naïf à 16×16/d=128, ~250x) + cross-attn O(M·d+d²)/point (~25 % du SIREN
+  à 128²/M=256). Briques existantes : `BlockCrossAttentionUpsampler`, `ops.Attention` (Q/K/V séparés).
+
+### INR feedforward — refonte mono-phase (nov. 2026) (`pynop/models/INR.py`, `core/blocks.py`)
+- **Architecture** : encodeur `INREncoder` → dynamique → décodeur SIREN, invariance de résolution.
+  - **Encodeur** à 2 modes (`encoder_mode`) : `"window"` = downsampling MSSWINNO-style — lifting linéaire
+    par pixel + PE adaptatif, puis `WindowCrossAttention` sur une grille `window_grid` (nw_h×nw_w) avec
+    `window_queries`^2 queries locales par fenêtre → M = nw_h·nw_w·m² tokens ; `"perceiver"` = M queries
+    globales apprenables sans PE (spécialisation par contenu). Sortie : M tokens × d ordonnés **row-major**
+    sur la grille latente 2-D `latent_grid` (récupérable pour RoPE/PE du décodeur). Contraintes vérifiées à
+    la construction (grille/token counts) + `ValueError` au forward si résolution non divisible.
+  - **Dynamique** : stack de `TransformerBlock` unifiés en espace token (B, M, d), RoPE optionnel
+    (`dynamics_rope`, coordonnées des cellules latentes dans [-1,1]²).
+  - **Décodeur** : `SirenBlock` avec **modulation locale** (`modulation="local"`) — style Perceiver : pour
+    chaque point de requête x_q, cross-attention Q=PE(x_q), K/V=z (les M tokens) → code local c(x_q), puis
+    FiLM sur ce code local à travers le backbone SIREN. **Lève le plafond de capacité K du FiLM global**
+    (§29 : avec un FiLM global, la famille représentable est bornée par hidden×n_couches×{scale,shift},
+    indépendant de M·d) — ici la modulation varie par point via c(x_q). Contrainte `token_dim % (2*in_ch)==0` ;
+    head FiLM init `trunc_normal(1e-2)` + biais nul → modulation ≈ identité au départ.
+- **Entraînement mono-phase standard** : l'INR s'entraîne comme n'importe quel modèle du dépôt via
+  `MultiStepNOModel` (fenêtrage temporel, curriculum AR, losses configurées) — plus de wrapper dédié,
+  plus de protocole multi-phasé. Config unique `configs/model_INR.json` + `training_PDEBench.json` :
+  `python -m pynop.training.train configs/model_INR.json configs/training_PDEBench.json [--pretrain]`.
+- **Supprimés (nov. 2026)** lors de la refonte : classe `CoralINR`, wrappers `INRModel`/`CoralINRModel`,
+  dispatch `_is_inr`/`_is_coral_inr`, module `pynop/training/train_inr.py` + entry point `pynop-train-inr`
+  + flag `--phases`, configs `model_INR_coral_*` / `model_INR_classical_*` / `training_INR*.json`,
+  notebooks `training_INR_{coral,classical}_PDEBench.ipynb`, `scripts/diag_inr_autodecode.py`,
+  `tests/test_coral_inr.py`. ⚠️ **Breaking** : les checkpoints INR/CoralINR anciens (attention Galerkin,
+  encodeur auto-décodage) ne se chargent plus — runs expérimentaux, acceptable.
+- **Pourquoi on a abandonné le méta-apprentissage CORAL** (historique §31–§39 dans `docs/session-notes.md`) :
+  la phase autoencoder CAVIA stagnait à E[u²] malgré les fixes successifs (inner-loss sommée §34, cibles O(1)
+  §36, repondération outer par énergie inverse « Option C » — résultat négatif validé full-scale). Diagnostic
+  final : le goulot = **reachabilité de la famille décodeur sous K pas de GD depuis z=0** (bassin d'attraction +
+  capacité), pas l'entraînement. La refonte remplace l'encodeur par un réseau explicite (window/perceiver) et
+  passe à l'entraînement direct mono-phase — plus simple, moins coûteux en VRAM (pas de CAVIA ~0.65 GB/sample).
+- **Validé (nov. 2026)** : 43 tests unitaires (`tests/test_inr_model.py` + `tests/test_siren_block.py`) ;
+  smoke GPU PDEBench RD — entraînement 2 époques loss ↓ (1.54→0.96), eval rollout complet R²=0.51 après ~126 pas,
+  drift AR attendu le long de la trajectoire.
+- **Utilitaires conservés sans consommateur** : `SnapshotDataset` / `snapshot_mode=True` et le mode slices
+  aléatoires (`n_slices`) dans `build_dataloaders` (§35) — fonctionnels et testés, mais plus aucun modèle du
+  dépôt ne les consomme après la refonte.
+
 
 ### Blocs Swin (§3, §9)
 - Les blocs adaptatifs **fixent le nombre de fenêtres** et déduisent la taille → invariance de
@@ -134,14 +180,13 @@ itérative, sur la branche `dev`.
   est passé de `/media/jlux` à `/run/media/jlux`.
 
 ### Configs JSON PDEBench (`configs/`, §20)
-- **Un `model_<name>.json` par modèle des notebooks** (10 au total : FNOvanilla, tuckerFNO, ITLNO, LNO,
-  LatentGalerkin, SwinNO, MSSwinNO_1stage, MSSwinNO, Transolver_linear, Transolver3) + **un seul
-  `training_PDEBench.json` partagé** (mêmes params d'entraînement pour tous). Usage :
+- **Un `model_<name>.json` par modèle des notebooks** (9 au total : FNOvanilla, tuckerFNO, LNO,
+  LatentGalerkin, SwinNO, MSSwinNO_1stage, MSSwinNO, Transolver_linear, Transolver3 — `model_ITLNO.json`
+  supprimé avec le modèle) + **un seul `training_PDEBench.json` partagé** (mêmes params d'entraînement pour
+  tous). Usage :
   `python -m pynop.training.train configs/model_<name>.json configs/training_PDEBench.json [--pretrain]`.
-  Variante : `training_ITLNO_ortho_sampled.json` (= PDEBench + régularisation ortho **sampled** dans
-  `shared_params`, §25) à utiliser avec `model_ITLNO.json`.
 - Conventions : `in_channels = 2 × input_steps(10) = 20` matérialisé ; `"activation": "GELU"` en string
-  (résolu par `build_model`) ; tuples → listes ; **`verbose` omis** pour ITLNO/LatentGalerkin
+  (résolu par `build_model`) ; tuples → listes ; **`verbose` omis** pour LatentGalerkin
   (`build_model` le désactive alors, comme les notebooks avant fit). Le champ `"name"` = nom d'exécution
   des notebooks → même arborescence de logs.
 - **Gotcha `MSSwinNO_1stage`** : `dec_num_windows=[(16,16)]` sur grille 16×16 = fenêtres **1×1**
@@ -222,9 +267,13 @@ itérative, sur la branche `dev`.
 - Usage : `python -m pynop.training.train MODEL_CONFIG.json TRAINING_CONFIG.json [--pretrain]` —
   `--pretrain` = section `"pretraining"`, sinon `"fulltraining"`. Exemples dans `configs/`
   (protocole notebooks à l'identique). Pas de visualisation : entraînement + logs + checkpoints.
-- **Checkpoints** : `last.ckpt` **chaque époque dès la première** (poids toujours disponibles) ;
-  `best_RMSE`/`best_val_RMSE` (top-k=2) seulement **dès que le rollout atteint le max de pas AR**
-  (`epoch >= final_AR`) — pendant la rampe du curriculum les métriques ne sont pas comparables.
+ - **Checkpoints** : `last.ckpt` **chaque époque dès la première** (poids toujours disponibles) ;
+   `best_RMSE`/`best_val_RMSE` (top-k=2) seulement **dès que le rollout atteint le max de pas AR**
+   (`epoch >= final_AR`) — pendant la rampe du curriculum les métriques ne sont pas comparables.
+  - Clés AR optionnelles : `max_AR_steps` (et ses sœurs `min_AR_steps`/`start_AR`/`final_AR`) peuvent être
+    absentes d'une section de phase — défaut 0 dans `build_training_config`. Les phases en mode slices
+    (`n_slices` présent) n'ont pas de rollout AR et ne déclarent aucune clé AR ;
+    seul le chemin windowed du dataloader exige `max_AR_steps` (`window_size = max_AR_steps + input_steps + 1`).
 - **Gotcha Lightning 2.x** : sous PL ≥ 2, `ModelCheckpoint` sauvegarde par défaut dans
   `on_train_epoch_end` (pas `on_validation_end`) → le gate de `CurriculumCheckpoint` est appliqué
   dans `_should_skip_saving_checkpoint` (choke point commun) et les checkpoints du driver passent
@@ -297,21 +346,18 @@ itérative, sur la branche `dev`.
 ---
 
 ## Prochaines étapes (session suivante)
-1. [ ] **ITLNO — variante à noyau explicite + init PCA** (« setup B », reporté de la session §25) :
-      flag `explicit_kernel` + `grid_size` dans ITLNO (paramètre `K(N,M)` alloué au build), initialisé par
-      `init_kernel_from_data` (déjà en place, corrigée) depuis quelques batches du train loader dans
-      `setup(stage="fit")`, garde anti-resume via `trainer.ckpt_path`. Complément possible : re-orthonormalisation
-      dure (`Newton_Schulz`/QR, §6) combinée à la loss annelée. Directement compatible avec le design actuel
-      (colonnes orthonormales → φ = K/d = K). À discuter.
-2. [ ] **ITLNO — A/B PDEBench** : nouveau design (§27–§28 : `kernel_context` + RoPE latent, sans mixing ni
-      jauge row-RMS) vs runs existants — comparer aux logs Aim/CSV des anciens runs (le code legacy n'est plus
-      reproductible : `"linear_kernel": false` supprimé).
-3. [ ] **LNO** : obtenir le script/config d'entraînement exact → identifier et corriger le point
+1. [ ] **INR : entraînement réel PDEBench** — protocole mono-phase standard (`configs/model_INR.json` +
+      `training_PDEBench.json`, driver classique). A/B à faire : encodeur `"window"` vs `"perceiver"`,
+      et si besoin un code plus gros (M=64/d=128 actuel → M·d) ; évaluer par rollout complet (`pynop-eval`)
+      et comparer R²/nRMSE aux autres modèles du dépôt sur le même dataset. Contexte : l'ancien protocole
+      multi-phasé a été abandonné après résultats négatifs (§31–§39 — stagnation CAVIA, reachabilité de la
+      famille décodeur sous K pas GD depuis z=0) ; la refonte entraîne directement end-to-end.
+2. [ ] **LNO** : obtenir le script/config d'entraînement exact → identifier et corriger le point
       de stagnation (candidats : loss relatif, grad clipping, LR+warmup, scheduler) (§4).
-4. [ ] Vérifier les classes restantes de `pynop/core/blocks.py` et `pynop/core/ops.py`.
+3. [ ] Vérifier les classes restantes de `pynop/core/blocks.py` et `pynop/core/ops.py`.
 
 > Historique des étapes terminées (DeepONet, SwinNO, UNet, UNO, Resnet unifiée, blocs IT, FNO,
-> lightning_model, IAETBlock, Transolver, driver CLI train.py, …) : voir `docs/session-notes.md`.
+> lightning_model, IAETBlock, Transolver, driver CLI train.py, INR multi-phase §31–§39 + refonte mono-phase, …) : voir `docs/session-notes.md`.
 
 ## Conventions
 - Environnement : conda `pytorch` (Python 3.12, Linux).

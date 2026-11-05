@@ -1713,3 +1713,827 @@ conditionnées **globalement** (`kernel_context`) ; (2) vérifier si la norme ap
   avec le design actuel (`init_kernel_from_data` renvoie des colonnes orthonormales → φ = K/d = K).
 - A/B PDEBench : nouveau design (ctx+rope, sans mixing ni jauge row-RMS) vs runs existants — comparer aux
   logs Aim/CSV des anciens runs (le code legacy n'est plus reproductible, cf. §1 ci-dessus).
+
+### 29. `SirenBlock` — vérification + modulation FiLM (port CORAL) (`pynop/core/blocks.py`, `tests/test_siren_block.py`)
+
+**Contexte** : préparation d'un autoencodeur INR conditionné pour opérateur neuronal —
+encodeur cross-attention vers inducing points → latent z(t) → dynamique latente →
+décodeur SIREN modulé évaluant u(x_q, z). Première étape demandée : vérifier le bloc
+SIREN existant puis l'étendre à la modulation, en référence au codebase CORAL
+(`github.com/LouisSerrano/coral`, `coral/siren.py` — lui-même basé sur
+`github.com/EmilienDupont/coin`).
+
+#### Vérification du `SirenBlock` existant (contre vsitzmann/siren officiel + CORAL)
+
+- Structure OK : `num_layers+1` lineaires, pas de sin après la couche finale (= `FCBlock(outermost_linear=True)` officiel).
+- Init première couche `U(±1/n_in)` et couches cachées `U(±√(6/n_in)/w0)` : conformes.
+- **Bug corrigé — init de la couche finale** : était en `xavier_uniform_` alors que l'officiel
+  (et CORAL) appliquent le schéma sine à *tous* les lineaires, y compris le dernier
+  (`U(±√(6/n_in)/w0)`). Pour h=64→out=1 : borne 0.30 (Xavier) vs 0.083 (référence) → sorties
+  initiales ~4× plus amples. Aligné sur la référence ; test de régression dédié
+  (`test_reference_init_bounds` garde `max|w_last| < 0.1`).
+- Biases à zéro : conservé (déviation documentée — l'officiel laisse le défaut PyTorch, CORAL
+  utilise `U(±w_std)` ; biais nuls = réseau impair en x au départ, choix défendable).
+- Note docstring : `num_layers` = nombre d'unités Linear→sin (total lineaires = num_layers+1) —
+  même convention que `MLPBlock`, clarifié dans la doc.
+
+#### Modulation FiLM ajoutée (port fidèle de CORAL `ModulatedSiren`)
+
+- Nouvelle classe `LatentToModulation` : un **réseau partagé unique** mappe le latent `(B, d)`
+  vers toutes les modulations (`num_layers=1` → simple linéaire = défaut CORAL ; >1 → pile
+  Linear+SiLU). ⚠️ Diffère de la description initiale « un MLP distinct par couche » : c'est le
+  choix CORAL qui a été porté (moins de params, couplage entre couches) — à réviser si besoin.
+- `SirenBlock(..., latent_dim=None)` : optionnel → **state-dict bit-compatible** avec l'ancien bloc
+  quand absent (testé : chargement strict d'un checkpoint legacy + forward identique).
+- Contrat : `forward(x (B, *, in_ch), latent (B, d))` ; le latent est un **vecteur plat par
+  sample** — la réduction des M tokens inducing points se fait en amont (côté encodeur), pas dans
+  le bloc. Couches modulées = celles suivies d'un sin (= `num_layers`, la couche finale jamais).
+- Paramétrisation CORAL : `h_l = sin(w0·((raw_scale+1) ⊙ (W h + b) + raw_shift))` — scale
+  **centré à zéro avec offset +1** (latent nul → modulation ≈ identité), layout du vecteur de
+  modulations `[scales toutes couches | shifts toutes couches]`. Flags `modulate_scale` /
+  `modulate_shift` (défaut PyNOP : les deux ; configs CORAL typiques : shift seul).
+- Init du film net = défaut PyTorch (fidèle CORAL) — alternative non implémentée : zéro-init de la
+  tête pour identité *exacte* au départ.
+- `latent` passé à un bloc non modulé → `ValueError` explicite (pas de no-op silencieux).
+
+#### Vérifications
+
+- `tests/test_siren_block.py` (9 tests) : structure, bornes d'init + garde anti-Xavier, compat
+  state-dict legacy, shapes modulation (B,H,W,C)/(B,N,C), **film zéroé → sortie == SIREN non
+  modulé** (invariante clé), gradients film+backbone, variantes scale/shift, erreurs.
+- Smoke E2E config CORAL-typique (hidden 256, depth 3, w0=20, latent 256) : 0.53 M params dont
+  **75 % dans le film net** (un seul linéaire 256→1536) — si ce ratio gêne : shift-only (÷2),
+  `latent_dim` plus petit, ou MLP par couche. Décodage @32 et @64 avec les mêmes poids OK ;
+  latent différent → champ différent ; fallback non modulé (`latent=None`) OK.
+- Suite complète : **368 tests passés** (dont 21 test_unet qui couvrent `PEBlock(method="siren")`).
+
+#### Prochaines étapes (INR conditionné)
+
+- Encodeur cross-attention → inducing points (M×d), réduction du latent vers le vecteur plat
+  attendu par le décodeur (mean-pool ou query unique à arbitrer).
+- Dynamique latente z(t)→z(t+dt) (FNO/Swin dans l'espace latent, réutilisable des modèles existants).
+- Wrapper Lightning + config pour l'entraînement de l'autoencodeur complet.
+
+### 30. `CoralINR` — port du protocole d'entraînement CORAL : auto-décodage + encodeur explicite + processeur en espace code (`pynop/models/INR.py`, `pynop/training/lightning_model.py`, `pynop/training/train.py`, `pynop/eval/eval.py`, `configs/`, `tests/test_coral_inr.py`)
+
+#### Contexte
+
+Suite directe de §29 (SIREN+FiLM). L'utilisateur a demandé un **wrapper Lightning dédié** car
+dans le papier CORAL (Serrano et al., NeurIPS 2023, arXiv:2306.07266 — « Operator Learning with
+Neural Fields »), **l'encodeur et le décodeur s'entraînent séparément par une méthode
+d'auto-décodage** (§3.4) : ce n'est pas un entraînement end-to-end d'un opérateur feedforward.
+
+Lecture du papier (HTML v2) + de la référence officielle `github.com/LouisSerrano/coral`
+(`coral/siren.py`, déjà analysée pour §29). Points clés retenus :
+
+- **Encode (§3.2, Eq. 1)** : pas de réseau encodeur — le code z est obtenu par K pas de GD
+  depuis z⁽⁰⁾=0 qui minimisent ℒ = MSE(decode(z), u) sur la grille d'observation. Le même INR
+  partagé encode tous les états d'une trajectoire (dynamics modeling, §4.2).
+- **Process (§3.2)** : g_ψ mappe z_t → z_{t+dt} ; MLP pour l'IVP, Neural ODE (RK4) pour la
+  dynamique. On retient ici un processeur discret par pas (transformer sur M tokens ou MLP plat).
+- **Decode (§3.2)** : SIREN modulé (Eq. 3 — **shift-only** dans le papier pour garder un espace de
+  modulation petit) ; hypernetwork linéaire z → φ_i.
+- **Training (§3.4, Eq. 4–5)** : deux étapes séparées. (1) méta-apprentissage du SIREN+hypernetwork
+  par **CAVIA 2ᵉ ordre** (backprop à travers les K pas inner ; Reptile 1ᵉʳ ordre = alternative moins
+  chère). (2) processeur entraîné en **espace code** avec INR gelé et codes fixes. « Using 3
+  inner-steps for training, or testing, was sufficient » → K=3 par défaut.
+
+#### Arbitrages de design
+
+- **Un seul modèle `CoralINR` + un wrapper `CoralINRModel`**, distincts du feedforward `INR` de la
+  session précédente (qui garde son encodeur cross-attention — les deux approches coexistent).
+- **La phase est un paramètre du model config** (`"phase": "autoencoder" | "encoder" | "processor"`),
+  pas une clé du training config : le gel des params doit exister **avant** `build_optimizer` (qui
+  filtre sur `requires_grad`) → trois configs `model_CoralINR_autoenc.json` / `model_CoralINR_encoder.json`
+  / `model_CoralINR_proc.json`, identiques sauf `"phase"` (+ `use_explicit_encoder` en phase processeur).
+  Le handoff passe par `--init-from` (state-dict strictement identique — même architecture, seul le gel
+  diffère ; l'encodeur explicite est donc **construit dans les trois phases** quand défini).
+  `--pretrain` sélectionne la section de training.
+- **Modulation shift-only par défaut** (`modulate_scale=False`) = fidèle au papier ; scale disponible.
+- **Losses** : MSE pur en phase 1 (Eq. 1), MSE espace code en phases 2/3 (encodeur : MSE(enc(u), z*) ;
+  processeur : Eq. 5) — les losses du training config ne s'appliquent à aucune des trois ; option
+  `field_loss_weight` (défaut 0) = loss de champ auxiliaire via le décodeur gelé, phase processeur
+  seulement (permet d'y brancher spectral etc.).
+- **RMSE loggé = RMSE champ** (prédictions décodées, no-grad) dans toutes les phases → les checkpoints
+  du driver (`monitor="RMSE"`/`"val_RMSE"`) fonctionnent sans modification.
+- **Contrat eval conservé** : `CoralINRModel._rollout(inputs, time_idx, cond, training, store_fields,
+  on_step)` mime celui de `MultiStepLightningBase` — rollout = code du dernier snapshot de la fenêtre
+  initiale (teacher-forcing) puis AR en espace code ; chaque code prédit est décodé et consommé par le
+  callback `on_step` (mémoire constante). Seuls les codes nécessaires sont calculés (cache par t) :
+  auto-décodage par défaut, passe encodeur explicite si `use_explicit_encoder=True`.
+- **Encodeur explicite** (`encoder_mode`, défaut None = protocole 2 phases d'origine) : réutilisation de
+  l'`INREncoder` cross-attention du feedforward `INR` (invariance de résolution, PE adaptatif), sortie
+  aplatie en code plat (B, M·d). Choix : **construit dans toutes les phases** quand défini → state-dict
+  identique pour les handoffs stricts ; gelé hors de sa propre phase. `use_explicit_encoder=True`
+  (config processeur) → `_rollout`/`forward` n'ont plus à payer les K pas GD en inférence.
+- **Prior gaussien sur les codes** (`latent_penalty`, défaut 0 = désactivé) : pénalité L2 λ‖z‖² ajoutée à
+  l'objectif inner — DeepSDF (Park et al., 2019), la référence de la littérature pour stabiliser l'espace
+  latent d'un autodécodeur et faciliter un entraînement ultérieur d'un encodeur explicite. Forme brute par
+  échantillon `λ·mean_B(‖z_i‖²)` : le ressort GD est `2λz` par composante, indépendant de la dimension du
+  code (fidèle DeepSDF). Appliquée dans les trois phases → **même valeur requise dans les trois configs JSON**
+  (cohérence des codes) ; contribution loggée `latent_penalty` en phase 1. ⚠️ Recommandé > 0 pour la phase
+  encodeur : le prior compacte les cibles z* près de l'origine et rend la régression plus facile (sans prior,
+  GD depuis 0 reste déterministe donc la cible est définie, mais moins stable).
+
+#### Implémentation
+
+- `CoralINR.encode(target, coords, second_order=None)` : la boucle inner. z feuille `(B, M*d)` init 0 ;
+  à chaque pas `gz = autograd.grad(mse(decode(z), u), z)`. Objectif inner = MSE + `lambda*||z||^2`
+  si `latent_penalty>0` (prior gaussien DeepSDF).
+  - **2ᵉ ordre** : `create_graph=True`, `retain_graph=False` (unrolling MAML canonique — le graphe du
+    gradient porte la chaîne). La loss outer est évaluée au **code final z^K** (après la boucle ;
+    décode supplémentaire, aucun surcoût mémoire pic) — correction d'un décalage z^(K−1)→z^K.
+  - **1ᵉʳ ordre** : `retain_graph=True` **obligatoire** sur chaque pas (la somme des K losses est
+    backpropagée une seule fois à la fin — bug classique sinon : « graph freed »), z détaché +
+    `requires_grad_(True)` entre les pas (losses aux codes pré-mise-à-jour).
+  - Le tout sous `torch.enable_grad()` : indispensable car l'eval et la validation Lightning tournent
+    sous `no_grad` mais ∂loss/∂z exige un graphe (sinon « does not require grad »).
+- Phase 2 (encodeur) : `_encoder_step` — cibles z* = codes auto-décodés **détachés** de l'INR gelé
+  (`_code_of` par snapshot, même profil de coût que la phase processeur), prédiction `encode_explicit(u)`
+  (un seul passe `INREncoder`, graphe uniquement via les params encodeur) ; loss = MSE espace code sur
+  tous les B×T snapshots du batch. RMSE loggé = RMSE champ de decode(enc(u)) (no-grad). Gel : phase
+  "encoder" → tout est gelé sauf `encoder.*` ; phase "autoencoder" avec encodeur construit → l'encodeur
+  est gelé (ses cibles bougent pendant la méta-apprentissage) ; phase "processor" → INR + encodeur gelés.
+- Phase 3 (processeur) : `_codes_for` auto-décode les T snapshots du batch (INR gelé → graphe uniquement
+  via z, libéré à chaque pas) ; rollout code-space avec curriculum AR + pondération temporelle + BPTT
+  identiques à la base. Coût inhérent CORAL : T×K décodes SIREN par step d'entraînement (pas de cache
+  des codes entre steps — les fenêtres stride se chevauchent, optimisation possible plus tard).
+- `use_explicit_encoder` : `_rollout.get_code(t)` et `CoralINR.forward` passent par l'encodeur explicite
+  au lieu du auto-décodage (inférence bon marché après la phase 2) ; l'**entraînement** de la phase 3
+  reste sur codes auto-décodés (fidèle CORAL — les codes y sont fixes).
+- Dispatch : `_is_coral_inr(model)` = `hasattr(model, "inr") and hasattr(model, "process")` (même style
+  que `_is_deeponet`) ; câblé dans `train.py` (avant le fallback MultiStepNOModel) et `eval.py`.
+
+#### Vérifications
+
+- `tests/test_coral_inr.py` (**35 tests**) : construction/gel par phase (3 phases)/compat state-dict
+  (2 et 3 phases), encode sous no_grad, **convergence méta-apprentissage** (MSE recon 0.46 → ~0.002 en
+  15 pas outer, les deux ordres), **formule exacte de l'objectif inner avec/sans prior** (second ordre :
+  `MSE(z^K) + lambda*mean(||z||^2)` vérifié par recomputation au code final ; premier ordre K=1 exact),
+  trajectoire GD modifiée par le prior, logging `latent_penalty` quand activé, **phase encodeur** :
+  gradients encodeur sans toucher l'INR/processeur gelés, dispatch `forward` sur `use_explicit_encoder`
+  (perturbation de l'encodeur change la sortie si et seulement si le flag est actif), **convergence de
+  l'encodeur vers les codes auto-décodés** (MSE code ×0.5 en 200 pas après handoff strict), rollout avec
+  encodeur explicite, apprenabilité du processeur en espace code (MSE 0.006 → ~0), gradients processeur
+  sans toucher l'INR gelé (même à travers la loss de champ auxiliaire), runs Trainer complets des trois
+  phases avec métriques `RMSE`/`val_RMSE`/`AR_steps`/`latent_penalty`, contrat `_rollout`
+  (`num_predictions = T − n_slices`, callback, store_fields), invariance de résolution (16² / 32² / 48×32).
+- Chemin driver réel : `build_model` sur les trois configs JSON → dispatch correct ; phase autoencoder =
+  5.19 M params trainables, phase encodeur = 0.10 M seulement (encodeur seul), phase processor = 0.79 M
+  (INR + encodeur gelés) — confirmé par la table de params Lightning ; **handoffs stricts** autoenc →
+  encoder → proc vérifiés (`load_state_dict(strict=True)`).
+- **Suite complète non régressée** : **403 tests** passés.
+
+#### Prochaines étapes
+
+- Entraînement réel PDEBench (3 phases) : phase 1 autoencoder (`--pretrain`) → phase 2 encodeur
+  (`--init-from` ckpt ph1, `latent_penalty > 0` recommandé pour des cibles z* compactes/stables) →
+  phase 3 processeur (`--init-from` ckpt ph2) ; valider la convergence de l'auto-décodage sur données
+  réelles et que l'encodeur explicite reproduit les codes (RMSE champ ≈ auto-décodage en eval) ; leviers
+  si mémoire/coût trop élevés : `meta_order="first"`, `n_decode_samples` ↓, K ↓, cache des codes.
+
+### 31. `INR` feedforward — entraînement multi-phase flexible + revert CoralINR à 2 phases (`pynop/models/INR.py`, `pynop/training/lightning_model.py`, `pynop/training/train.py`, `configs/`, `tests/test_inr_model.py`)
+
+#### Contexte
+
+L'utilisateur a clarifié que le modèle **CoralINR était finalisé** (protocole CORAL 2 phases :
+autoencoder → processeur) et que l'entraînement multi-phase demandé concernait le modèle **`INR`**
+feedforward (encodeur cross-attention + dynamique transformer + décodeur SIREN+FiLM), pas CoralINR.
+La session précédente avait à tort ajouté un encodeur explicite + phase "encoder" à CoralINR.
+
+#### Revert CoralINR
+
+- Supprimé de `CoralINR` : params `encoder_mode`, `use_explicit_encoder`, construction de l'encodeur,
+  méthode `encode_explicit()`, phase `"encoder"` (validation + gel), dispatch dans `forward()`.
+- Supprimé de `CoralINRModel` : `_encoder_step()`, dispatch "encoder" dans training/validation steps,
+  chemin encodeur explicite dans `_rollout.get_code`, print encoder.
+- Configs : supprimé `model_CoralINR_encoder.json` ; retiré `encoder_mode`/`use_explicit_encoder` des
+  deux configs restantes (autoenc + proc).
+- Tests : retirés les 10 tests encodeur de `test_coral_inr.py` (classe `TestEncoderPhase`, assertions
+  encoder dans construction/validation, parametrize "encoder" du trainer run) → 25 tests restants.
+- Gel CoralINR restauré : "autoencoder" = INR seul trainable (processor gelé), "processor" = processor
+  seul (INR gelé).
+
+#### Modifications de la classe `INR`
+
+- **Nouveaux params constructeur** (sans poids, n'affectent pas le state dict) :
+  - `n_inner_steps` (K=3), `inner_lr` (α=1e-2), `latent_penalty` (λ=0), `meta_order` ("second") —
+    hyperparams de l'auto-décodage, doivent être identiques dans tous les configs d'un protocole.
+  - `phase` : "autoencoder" | "encoder" | "processor" — contrôle le gel à la construction.
+  - `freeze_enc_dec_in_proc` (True) : en phase processor, geler enc+dec (True) ou fine-tuning joint (False).
+  - `ae_mode` : "meta" (CORAL-style, 3 phases) | "direct" (classique, 2 phases). Validation :
+    `phase="encoder"` exige `ae_mode="meta"`.
+- **Gel par phase** :
+  - "autoencoder" : dynamique gelée ; enc+dec trainables. Le wrapper gèle en plus l'encodeur si meta.
+  - "encoder" : dec+dynamique gelés ; encodeur seul.
+  - "processor" : enc+dec gelés par défaut ; dynamique seule (ou tout si `freeze_enc_dec_in_proc=False`).
+- **Méthodes composants** exposées pour l'entraînement par phases :
+  - `encode_only(x, cond)` → (B, M, d) tokens.
+  - `decode_only(z_flat, coords)` → (B, H*W, C_out).
+  - `apply_dynamics(tokens)` → (B, M, d) (stack TransformerBlock + norm).
+  - `autodecode(target, coords, second_order=None)` → (z detached, loss) — K pas GD sur code plat
+    depuis 0, même implémentation que `CoralINR.encode` (CAVIA/Reptile, prior L2 optionnel,
+    `torch.enable_grad()` pour les contextes no_grad).
+- `forward()` refactorisé pour utiliser ces méthodes (comportement identique vérifié par test).
+
+#### Wrapper Lightning `INRModel` (nouveau)
+
+- Dispatch auto dans train.py via `_is_inr(model)` (heuristic : `encoder` + `dynamics_blocks` +
+  `decoder`) — placé après `_is_coral_inr`, pas de conflit.
+- **Phase "autoencoder"** :
+  - `ae_mode="meta"` : méta-apprentissage du décodeur via auto-décodage (identique à CoralINRModel) ;
+    encodeur gelé par le wrapper (pas dans le graphe).
+  - `ae_mode="direct"` : reconstruction directe MSE(decode(encode(u)), u) sur tous les B×T snapshots ;
+    enc+dec reçoivent des gradients, dynamique hors graphe.
+- **Phase "encoder"** (meta seulement) : cibles = codes auto-décodés gelés (tous B×T snapshots),
+  loss MSE(encode(u).flatten(), z*) en espace code ; RMSE loggé = RMSE champ de decode(enc(u)).
+- **Phase "processor"** : dynamique en **espace token** (B, M, d) — pas de code plat comme CoralINR.
+  Loss MSE(apply_dynamics(z_t), z*_{t+1}) avec curriculum AR + pondération temporelle + BPTT identiques
+  à `MultiStepLightningBase`. Codes teacher-forcing via l'encodeur explicite (un seul passe forward).
+  Optionnelle loss de champ auxiliaire si des losses sont configurées.
+- **Eval** : `_rollout` respecte le contrat `MultiStepNOModel._rollout` — codes par encodeur (pas de
+  boucle GD), dynamique AR, décode par pas, callback `on_step`.
+- `RMSE`/`val_RMSE` = RMSE champ dans toutes les phases → monitoring checkpoints du driver inchangé.
+
+#### Configs (5 fichiers)
+
+- Protocole A : `model_INR_coral_{autoenc,encoder,proc}.json` — mêmes params d'architecture, seuls
+  `"phase"` et `"freeze_enc_dec_in_proc"` varient.
+- Protocole B : `model_INR_classical_{ae,proc}.json` — idem avec `ae_mode="direct"`.
+- Tous partagent la même architecture (9.48 M params) → state-dict compatible entre protocoles et
+  phases (handoffs `--init-from` stricts vérifiés).
+
+#### Tests (`tests/test_inr_model.py`, 38 tests)
+
+- Construction/gel : toutes les combos phase×ae_mode, joint fine-tune, validation des erreurs.
+- Composants : shapes encode_only/decode_only/apply_dynamics, forward == composition des composants.
+- Auto-décodage : shapes/detach, no_grad, convergence méta (2 ordres), gradients isolés au décodeur.
+- AE directe : convergence reconstruction, gradients enc+dec.
+- Phase encodeur : gradients isolés à l'encodeur, **convergence vers les codes auto-décodés** après
+  handoff strict du décodeur méta-apprenti.
+- Phase processeur : gradients dynamiques sans toucher enc/dec gelés, apprenabilité du mapping token.
+- Wrapper INRModel : rejet non-INR, gel encodeur en meta (pas en direct), runs Trainer complets des 5
+  combos phase/mode avec `RMSE`/`val_RMSE`, `latent_penalty`, `AR_steps`, contrat `_rollout`,
+  invariance de résolution.
+
+#### Vérifications
+
+- **Suite complète non régressée** : **431 tests** passés (25 CoralINR + 38 INR + 368 autres).
+- Build des 5 configs via `build_model` → dispatch correct, params trainables cohérents avec le gel.
+
+#### Prochaines étapes
+
+- Entraînement réel PDEBench : comparer protocole A (3 phases) vs B (2 phases) sur le même dataset ;
+  tester `freeze_enc_dec_in_proc=True/False` en phase processeur ; `latent_penalty > 0` recommandé
+  pour la phase encodeur du protocole A.
+
+### 32. Orchestrateur multi-phasé INR + pertes de l'AE classique (`pynop/training/train.py`, `pynop/training/lightning_model.py`, `configs/`, `tests/test_inr_model.py`)
+
+#### Contexte / demande
+
+Lancer **en une commande** les 3 phases du protocole CORAL-style (ou les 2 phases du protocole
+classique) au lieu de chaîner manuellement trois/lancements avec `--init-from`. Et, pour l'AE
+**classique** (`ae_mode="direct"`), utiliser par défaut une perte **MSE + Spectral + Sobolev**
+au lieu d'un simple MSE.
+
+#### Décision — fonction dans `train.py` (pas un script séparé)
+
+- `run_training()` est déjà réutilisable : il charge configs/modèle/dataloaders/checkpoints/logs/Aim
+  et **retourne le logdir** ; les checkpoints partent dans `<logdir>/last.ckpt`. Chaîner = appeler
+  `run_training()` en boucle avec `init_from=<logdir précédent>/last.ckpt`. Un script séparé aurait
+  dupliqué tout ce câblage ou importé de train.py de toute façon, et créé un 2ᵉ entry point divergent
+  de la convention « un seul driver config-driven ». Le chaînage par retour de logdir évite aussi le
+  parsing fragile de stdout d'un shell script. (`run_all.sh` orchestre *plusieurs modèles × 1 phase* ;
+  le cas INR est *1 modèle × phases séquentielles dépendantes*, d'où l'orchestrateur Python.)
+
+#### Implémentation
+
+- **`run_inr_phases(model_config_paths, training_config_path, device, output_root, pretrain_indices)`**
+  dans `train.py` : parcourt les ModelConfigs en ordre, chaque phase (sauf la 1ʳᵉ) warm-start via
+  `init_from = logdirs[i-1]/"last.ckpt"` ; règle pretrain par défaut `{0}` (1ʳᵉ phase sur `"pretraining"`,
+  le reste sur `"fulltraining"`), surridable via `pretrain_indices` (`[]` = tout fulltraining). En cas
+  d'échec d'une phase : les checkpoints précédents restent sur disque, l'erreur est enveloppée dans un
+  `RuntimeError` nommant la phase (re-levée → exit non nul) ; reprise manuelle via `--init-from`.
+- **CLI** (`parse_args`/`main`) : deux modes mutuellement exclusifs. Simple (inchangé) :
+  `MODEL.json TRAINING.json [--pretrain]`. Multi : `--phases M1 [M2 ...] --training-config T.json
+  [--pretrain-phases IDX,...]`. Les positionnels deviennent optionnels (`nargs='?'`) ; validation croisée
+  dans `main` (SystemExit sur combo ambiguë). Mode simple intact → `run_all.sh` et commandes existantes OK.
+- **Pertes AE classique** : `_autoencoder_step_direct` consomme désormais la liste `self.loss_fn`
+  (config `losses:`) en **channels-first** `(B,C,H,W)` — conversion indispensable car `SpectralLoss`/
+  `SobolevLoss` exigent ce layout (l'ancien code passait channels-last). Repli sur MSE simple si aucune
+  loss configurée. Le chemin méta (CORAL, Eq. 1 = MSE pur) est inchangé.
+- **Pondération** : nouvelle clé `shared_params.ae_loss_weights` (scalaire ou liste ; absent → poids
+  unitaires égaux), lue uniquement par le wrapper INR (`ae_loss_weights` de `INRModel.__init__`, normalisée
+  comme `loss_weights`). Choix utilisateur : **clé dédiée** plutôt que réutiliser `loss_weights=[1e4,...]`
+  (calibrée pour l'auxiliaire du processeur — la réutiliser ici équivaut à une LR effective ×1e4 → divergence).
+  `_weighted_losses` gagne un paramètre optionnel `per_loss_weights` (backward-compatible) ; ajouté à
+  `training_PDEBench.json` (`[1.0,1.0,1.0]`, ignoré par les autres modèles).
+
+#### Tests (`tests/test_inr_model.py`, +12 tests → 50 dans le fichier)
+
+- **Pertes AE** : poids unitaires par défaut ; normalisation scalaire/liste/mismatch ; **chaque perte
+  câblée en channels-first** (bascule d'un poids unique reproduit exactement cette perte seule — prouve le
+  layout) ; `ae_loss_weights` ignore bien les `loss_weights=[1e4]` du processeur ; gradients enc+dec à
+  travers l'objectif multi-pertes ; run Trainer complet avec les 3 losses (`loss`/`val_RMSE`).
+- **Orchestration** (mock de `run_training`) : chaînage `init_from` + règle pretrain par défaut ; override
+  `pretrain_indices=[]` / `[0,1]` ; propagation d'erreur (RuntimeError nomme la phase, checkpoints préservés) ;
+  entrées invalides (`ValueError`). Parser `--pretrain-phases` (absent/vide/liste/invalides).
+
+#### Vérifications
+
+- **Suite complète non régressée** : **443 tests** passés (50 INR + 25 CoralINR + 368 autres), ~22 s.
+- Parsing CLI validé sur les deux modes + tous les cas ambigus ; `--help` propre.
+
+#### Prochaines étapes
+
+- Entraînement réel PDEBench via `--phases` (les deux protocoles) — voir §31 pour les configs et le
+  choix des hyperparams (`latent_penalty`, `meta_order`).
+
+### 33. Notebook interactif d'entraînement INR CORAL-style + visualisation (`notebooks/training_INR_coral_PDEBench.ipynb`)
+
+#### Demande
+
+Un notebook (dans `notebooks/` du codebase, inspiré des notebooks de `/run/media/jlux/SSD2/pyNOP`) pour
+réaliser l'entraînement **3 phases** CORAL-style de l'INR, avec visualisation du modèle (**torch summary**)
+et, après entraînement, des reconstructions en **AE pur** et en **rollout prédictif autorégressif**.
+
+#### Structure (26 cellules : 12 code / 14 markdown)
+
+- Config avec toggle `QUICK` (`True` = smoke test rapide : 3 époques/phase, peu d'échantillons ;
+  `False` = protocole complet fidèle à `training_PDEBench.json`). Architecture INR partagée par les 3
+  phases (seule la clé `phase` change) ; hyperparams d'auto-décodage sans poids.
+- **Torch summary** : `torchinfo.summary(model, input_data=...)` trace encodeur → dynamique → décodeur
+  SIREN+FiLM + répartition des paramètres par composant (encoder/dynamics/decoder).
+- **Entraînement en-process** : helper `train_phase(phase, section, init_state)` construit le modèle pour la
+  phase (gel correct), warm-start strict depuis l'état précédent, optimiseur sur les params trainables,
+  wrapper `INRModel` + `pl.Trainer.fit`. Les 3 phases s'enchaînent en transmettant le state dict.
+- **Visualisation** : `ae_reconstruct` (encode→decode par snapshot) et `predictive_rollout` (seed sur un code
+  GT puis `apply_dynamics`+`decode` en AR pur — miroite `INRModel._rollout` inférence), affichés via
+  `plot_interactive` (`notebooks/utils.py`) + courbe d'erreur du rollout.
+
+#### Bug détecté à la validation (corrigé)
+
+- **Mismatch de device dans torchinfo** : le modèle est sur CUDA (`.to(device)`) mais
+  `input_data=torch.randn(...)` était créé sur CPU → `RuntimeError: Expected all tensors to be on the same
+  device`. Corrigé en passant `device=device` à `torch.randn` (les notebooks de référence font bien `.to("cuda")`
+  sur les données d'entrée).
+
+#### Validation
+
+- **Exécution end-to-end GPU** (`nbconvert --execute`, variante aggressive-quick : 1 époque/phase, méta 1ᵉʳ
+  ordre, très peu d'échantillons) : **12/12 cellules exécutées, 0 erreur**, sur données PDEBench réelles —
+  summary OK, 3 phases chaînées OK, reconstructions AE + rollout AR + courbe d'erreur générés (figures plotly).
+- Notebook livrable strictement valide (`nbformat.validate`), sans outputs résiduels.
+
+#### Prochaines étapes
+
+- Entraînement complet : `QUICK = False`, relancer toutes les cellules ; checkpoints dans
+  `runs/INR_coral_<timestamp>/<phase>/last.ckpt`. Évaluation complète via `pynop.eval.eval`.
+
+### 34. INR phase 1 (autoencoder méta) — stagnation totale : diagnostic + fix de la convention inner-loss (`pynop/models/INR.py`, `tests/test_coral_inr.py`)
+
+#### Demande
+
+La phase 1 du run PDEBench réel ne s'entraîne pas : loss plate sur tout le run (300 époques,
+5099 steps). Vérifier les logs (`notebooks/runs/INR_coral_20261104-143235/autoencoder`) et les
+hyperparamètres du papier CORAL (arXiv:2306.07266, annexe B — p. 20+).
+
+#### Diagnostic (preuves)
+
+- **Logs** : `loss_step` ≈ 0.0018–0.0027 dès le step 19, aucune tendance sur 5099 steps ;
+  `RMSE_step` ≈ 0.043–0.052 plat. Un seul pic (step 3759 : loss=0.128).
+- **Profil d'amplitude du dataset** : E[u²(t=0)] = **1.01** (blob gaussien initial), t≥2 →
+  ≈ 0.002–0.005 (décroissance quasi instantanée, remontée lente jusqu'à 0.0055 à t=50).
+- **Interprétation exacte** : `loss = E[u²](meta-batch)` — le décodeur est non corrélé avec u et
+  l'auto-décodage ne fit rien. Le pic step 3759 = un meta-batch contenant le snapshot t=0 :
+  (1/8)·1.0 + (7/8)·0.002 ≈ **0.13** ✓. Donc « stagnation » = zéro apprentissage, pas de plateau
+  d'optimisation.
+- **Boucle inner morte à l'init** : ‖∇_z L‖ ≈ 2e-3 (données brutes) / ~1e-2 (variance unitaire),
+  max|gz| ≈ 6.5e-5 sur 8192 composantes ; finite-diff : une perturbation ‖dz‖≈26 ne change la sortie
+  que de ≤0.17. Même avec le film net ×30, K=3 pas ne réduisent le MSE que de 0.2 %. **C'est normal** —
+  la boucle inner est faible à l'init chez CORAL aussi ; c'est le méta-apprentissage outer qui la
+  construit sur des milliers d'époques (papier Fig. 8 / C.7 : réduction ×10 du MSE de reconstruction
+  en 2ᵉ ordre, instable en 1ᵉʳ).
+- **Graphe CAVIA correct** : les gradients outer atteignent tous les params du décodeur (vérifié) —
+  pas de bug de graphe. Le gradient outer sur le film net est ~1e-9 (∂decode/∂z ≈ 0), celui sur la base
+  SIREN = gradient de reconstruction classique (~1e-4..1e-2).
+- **Cause racine = bug de port** : `autodecode`/`encode` utilisaient `F.mse_loss(pred, t_flat)` qui
+  **moyenne sur le meta-batch B** → chaque code reçoit un gradient divisé par B. CORAL multiplie la MSE
+  per-element par `batch_size` (`coral/metalearning.py`, commentaire : « each set of modulations is fit
+  independently and the size of the gradient should not depend on how many elements are in the batch »).
+  Avec `n_decode_samples=8`, le α effectif était 0.01/8 et le signal outer CAVIA cassé.
+
+#### A/B test décisif (CPU, grille 64×64, B=8, K=3, 150 steps outer, probe auto-decode MSE)
+
+| Configuration | Trajectoire probe MSE |
+|---|---|
+| (a) actuel : `F.mse_loss` inner + AdamW(2e-4, wd=5e-4) | 0.132 → **plat** → 0.143 (aucun apprentissage) |
+| (b) convention CORAL (×B) + Adam(2e-4) | 0.132 → **0.123** (descente nette, −7 % en 150 steps) |
+| (c) convention CORAL + AdamW(2e-4, wd=5e-4) | **identique à (b)** au step près |
+
+→ La normalisation inner-loss est le facteur unique ; l'optimiseur (Adam vs AdamW+wd) n'a pas d'effet.
+Après fix, `autodecode` reproduit exactement la trajectoire de (b)/(c).
+
+#### Fix appliqué
+
+- `INR.autodecode` **et** `CoralINR.encode` : inner loss = MSE par échantillon **sommé sur le meta-batch**
+  `((pred - t_flat)²).reshape(B, -1).mean(dim=1).sum()` ; `latent_penalty` passé de `.mean()` à `.sum()`
+  (même convention — le ressort GD reste `2λz_i` par échantillon). Docstrings mis à jour.
+- ⚠️ **Échelle de la loss loggée** : `loss` vaut désormais B× le MSE moyen (B = `n_decode_samples`) →
+  comparer les ordres de grandeur via le RMSE, pas la loss brute.
+- Tests : `tests/test_coral_inr.py` — helper `_recon_mse` + 2 assertions alignés sur la convention ;
+  import `F` inutilisé retiré. **Suite complète : 443 passés.**
+
+#### Hyperparamètres CORAL (annexe B, p. 20+ — dynamics modeling / Navier-Stokes)
+
+- INR : d_z=128, depth 4, width 128, **ω₀=10** ; init SIREN = Sitzmann (identique à la nôtre),
+  hypernetwork = init PyTorch par défaut.
+- Phase INR (méta) : batch **64 fonctions**, **10 000 époques**, λ_outer = **5e-6** (Adam, pas de wd),
+  α_inner = 1e-2, K = 3 ; scheduler ReduceLROnPlateau (patience 250, min 1e-5).
+- Codes : z-score normalisation avant le processeur (B.1.2) — std des codes « raw » dans [1e-3, 5e-2].
+- C.8 : w₀=30 améliore légèrement la reconstruction NS (donc w₀=30 défendable, dépend du dataset).
+
+#### Pistes secondaires (non appliquées — choix utilisateur)
+
+Notre run s'écartait aussi de CORAL sur le budget et l'échelle :
+1. **Budget outer** : ~5 000 updates vs ~310 000 chez CORAL (~60×). Augmenter époques pretraining
+   (300 → 1000+) et/ou `n_samples` (40 → 400) pour laisser le méta-apprentissage converger.
+2. **Meta-batch** : `n_decode_samples` 8 → 32–64 (gradient outer moins bruité, taille batch CORAL).
+3. **Normalisation des données** : std du champ ≈ 0.13 non normalisé (CORAL travaille sur données
+   normalisées) ; `scale=1/std` dans le dataloader rendrait les gradients O(1) (‖gz‖ mesuré ×6 en
+   variance unitaire).
+4. **Dimension de code** : M·d = 8192 vs d_z = 128 — GD à K pas depuis 0 bien plus difficile, et l'init
+   du film net rétrécit comme √(1/d_z). Options : réduire `num_latent`×`latent_dim`, ou scaler l'init du
+   film net par ~√(8192/128) ≈ 8.
+5. **w₀** : essayer 10 (défaut CORAL) — secondaire (C.8).
+
+ ### 35. INR : dataloader classique pour les phases décodeur/encodeur + séparation du driver INR + visualisation par phase dans le notebook (`pynop/dataloader`, `pynop/training`, `notebooks`)
+
+ #### Demande
+
+1. L'entraînement des **décodeurs et encodeurs** (phases autoencoder/encoder) n'a pas besoin d'un
+   dataloader qui génère des séries temporelles — un dataloader classique suffit. Intégrer ça dans
+   les scripts d'entraînement INR.
+2. Séparer les routines d'entraînement des modèles INR des autres modèles de neural operators
+   (lisibilité).
+3. Mettre à jour le notebook `training_INR_coral_PDEBench.ipynb` : une cellule de visualisation
+   **après chaque phase** — qualité de l'autodecodeur, de l'autoencodeur, et du modèle complet avec
+   prédiction de trajectoire.
+
+ #### Changements
+
+ 1. **`SnapshotDataset`** (`pynop/dataloader/dataloader.py`) : vue « classique » d'un
+    `TemporalWindowDataset` construit en `T_unroll=1` — chaque item est une frame unique
+    `(field [C,H,W], t0[, cond])`. Implémentée par **composition** (pas de sous-classe par format) :
+    elle réutilise tous les hooks format (lecture HDF5, concat porosity, coefficients ayz2 → `cond`,
+    normalisation, modes RAM/disk) et délègue les attributs (`sample_ids`, `load_trajectory`, ...) via
+    `__getattr__`. `build_dataloaders(..., snapshot_mode=True)` : `T_unroll=1, step=1` (le `delta_ts`
+    est ignoré — toutes les frames de `[min_id, max_id]` sont des échantillons), retourne
+    `window_size=1`, message « SNAPSHOT mode ».
+ 2. **Wrappers Lightning** (`pynop/training/lightning_model.py`) : `_unpack_batch` de `INRModel` et
+    `CoralINRModel` accepte les batches snapshots (fields 4-D `[B,C,H,W]`) en les promouvant à une
+    fenêtre d'une frame — tous les steps de phase voient le même contrat `(B,T,C,H,W)`. Garde-fou
+    `_check_windowed` dans la phase **processor** (train + val, les deux wrappers) : `T <= n_slices`
+    → `ValueError` explicite au lieu d'un rollout vide silencieux.
+ 3. **Driver** (`pynop/training/train.py`) : `run_training` sélectionne automatiquement le mode
+    snapshot — INR phases `"autoencoder"`/`"encoder"`, CoralINR phase `"autoencoder"` (le processeur
+    reste fenêtré, rollouts AR). **Séparation** : `run_inr_phases` + parser `--pretrain-phases`
+    déplacés dans le module dédié **`pynop/training/train_inr.py`** (driver INR complet, entry point
+    `pynop-train-inr`, usage `python -m pynop.training.train_inr --phases M1.json ... --training-config T.json`).
+    Backward-compat : re-export paresseux PEP 562 dans `train.py` (`from pynop.training.train import
+    run_inr_phases` et `_parse_pretrain_phases` continuent de fonctionner) ; le flag `--phases` de
+    `pynop.training.train` est conservé et délègue au driver dédié.
+ 4. **Notebook** (`notebooks/training_INR_coral_PDEBench.ipynb`, 26 cellules) :
+    - `make_dataloaders(phase_name, section)` — mode snapshot pour autoencoder/encodeur, fenêtré pour
+      le processeur ; `train_phase` construit les loaders par phase.
+    - Helper `load_inference_model(state)` (architecture complète sans gel + chargement strict).
+    - **Cellules de visualisation après chaque phase** : (1) qualité de l'**auto-décodeur** — K pas de
+      GD depuis z=0 puis `decode(z*)` sur des snapshots de validation (`autodecode_reconstruct`) ;
+      (2) reconstruction **AE pur** — `encode(u) → decode(encode(u))` sur les mêmes snapshots
+      (`ae_reconstruct`) ; (3) **prédiction de trajectoire complète** — rollout AR depuis un seed
+      (`predictive_rollout`) + courbe d'erreur par pas. Les anciennes cellules de visualisation en fin
+      de notebook sont remplacées par celles-ci.
+    - Phase 2 : warm-start par défaut = chaînage depuis `state` (l'option checkpoint disque reste en
+      commentaire).
+
+ #### Décisions & gotchas
+
+ - **Composition plutôt que sous-classement** : un `SnapshotDataset` par format aurait dupliqué la
+   lecture HDF5/normalisation ; la vue par composition fonctionne pour les 5 formats sans code
+   supplémentaire. Le contrat batch snapshot est 4-D (le tenseur par échantillon du dataset de base
+   est `(T_unroll=1, C, H, W)` — **4-D**, le 5-D n'apparaît qu'après collation du DataLoader).
+ - **Pickle** : pendant l'unpickling (workers du DataLoader), pickle probe `hasattr(inst, "__setstate__")`
+   **avant** la restauration de l'état → `__getattr__` doit lever `AttributeError` (pas `KeyError`)
+   quand `base` n'est pas encore dans `__dict__`, sinon le round-trip échoue. Testé sur tous les
+   protocoles pickle + `num_workers=2`.
+ - **Garde-fou processor** : sans lui, un batch snapshot en phase dynamique donne `total_steps = T-n < 0`
+   → boucle vide → loss 0 silencieuse. Le `ValueError` pointe vers le bon type de dataloader.
+
+ #### Validation
+
+ - 16 tests ajoutés (7 `test_dataloader.py` : contrat item, range temporelle, délégation, guards,
+   pickle, snapshot_mode pdebench + ayz2/cond ; 7 `test_inr_model.py` : promotion 4-D→5-D, Trainer runs
+   snapshots meta/direct/encoder, rejet processor ; 2 `test_coral_inr.py`) — **suite complète : 459 passés**.
+ - Smoke test end-to-end `run_training` sur données PDEBench réelles (INR autoenc → « SNAPSHOT mode »,
+   INR processor → fenêtré, 1 époque CPU chacun).
+ - Dry-run du notebook sur données réelles : loaders par phase + les 3 helpers d'inférence + round-trip
+   strict de `load_inference_model` — OK.
+
+  ### 36. INR phase 1 (autoencoder méta) — stagnation persistante après le fix §34 : diagnostic de l'écart d'amplitude + normalisation des cibles (`notebooks/training_INR_coral_PDEBench.ipynb`)
+
+  #### Demande
+
+  Le run PDEBench réel relancé dans le notebook (post-fix §34, snapshot mode §35) montre la même
+  stagnation que précédemment. Vérifier les paramètres d'entraînement et proposer une solution.
+
+  #### Diagnostic (preuves)
+
+  - **Run analysé** : `INR_coral_20261104-175145/autoencoder` (~epoch 97/300, step ~5600).
+    `val_RMSE_epoch` parfaitement plat à ~0.104 (quintiles 0.1037 | 0.1049 | 0.1037 | 0.0967 | 0.1057) ;
+    `loss_step` médiane 0.017, 16 % des steps > 0.5 (spikes = meta-batch contenant un frame t=0).
+  - **Le fix §34 est bien actif** : pynop est installé en *editable* vers ce repo ; `INR.autodecode`
+    contient la convention sommée ; le LR OneCycleLR monte bien à 2e-4 (vérifié dans le CSV).
+  - **Probe directe du checkpoint** (auto-décodage K=3 depuis z=0, frames de validation) :
+    RMSE = std **sur tous les frames** — t=0 : 1.0029 vs std 1.0025 ; t≥4 : ratio RMSE/std ∈ [1.03, 1.29].
+    Le décodeur prédit zéro partout → stagnation totale, signature identique à l'avant-fix §34.
+  - **Cause racine = écart d'amplitude des cibles** (profil du dataset, 60 sims) :
+    std(t=0) ≈ 1.0 pour **toutes** les simulations (min 0.99 / max 1.01), std(t≥2) ≈ 0.04–0.07 →
+    écart d'énergie ~400× entre le frame initial et tous les autres. En snapshot mode (`step=1`,
+    `min_id=0`), chaque pool contient ces frames t=0 : (a) la boucle inner GD depuis z=0 a des
+    gradients minuscules sur les frames bas-amplitude → leurs codes restent ≈ 0 ; (b) le signal outer
+    CAVIA est dominé par l'énergie des frames t=0 ; (c) `val_RMSE` est lui-même dominé par t=0
+    (1 frame sur 51 porte ~97 % de l'énergie totale).
+  - **A/B test décisif** (CPU, 64×64, S=8, K=3, Adam(2e-4), 150 steps outer — même setup que §34) :
+
+    | Setup | loss (step 0 → 149) | probe t=0 RMSE | probe late RMSE |
+    |---|---|---|---|
+    | A : données brutes incl. t=0 (config notebook) | 0.041 → 0.020 (plat à E[u²]) | 1.0042 → **1.0041** (zéro apprentissage) | 0.0605 → 0.0527 (−13 %, ≈ prédicteur nul) |
+    | B : frames t≥4 × 20 (cibles O(1)), init fraîche | 9.07 → **0.67** (−93 %) | — (hors distribution) | 1.52 → **1.14** (−25 %, toujours en descente) |
+
+    → L'écart d'amplitude tue le méta-apprentissage ; des cibles O(1) relancent la descente
+    immédiatement. Le fix §34 (convention inner-loss) restait nécessaire mais insuffisant.
+  - **Validation à l'échelle complète** (GPU, 128×128, S=8, K=3, AdamW(2e-4, wd=5e-4) — optimiseur
+    exact du notebook, pool t≥4 × 20 de 40 sims, probes hors échantillon sim 0098/0099) :
+    loss 6.5 → **1.0** en 300 steps ; probe t=30 RMSE/std 1.03 → **0.86**, probe t=50 1.05 → **0.78**
+    (R² ≈ 0.4 déjà, descente continue). Coût mesuré : ~69 ms/step en régime établi.
+
+  #### Fix appliqué (config notebook uniquement — aucun changement de code)
+
+  `notebooks/training_INR_coral_PDEBench.ipynb` :
+  - **`min_id = 4`** dans les deux sections (`pretraining` et `fulltraining`) : exclut t=0..3, le seul
+    régime haut-amplitude (t≥4 : std ∈ [0.041, 0.069], facteur ~1.7 — bande homogène).
+  - **`scale = 20.0`** dans `ds_cfg` (≈ 1/std des frames t≥4) : toutes les cibles deviennent O(1),
+    ce qui aligne `inner_lr = 0.01` sur l'α_inner du papier CORAL (données normalisées).
+  - **`n_samples = 400`** en pretraining (était 40) : ~588 steps outer/époque → ~176 k updates sur
+    300 époques ≈ budget CORAL (~310 k) ; RAM OK (400 traj. ≈ 21 GB, machine à 124 GB).
+  - `n_decode_samples = 8` conservé (validé dans l'A/B et la validation full-scale) — monter à 16–32
+    si la VRAM le permet (gradient outer moins bruité ; CORAL : 64).
+
+  #### Conséquences & gotchas
+
+  - **Toutes les métriques sont désormais en espace ×20** : RMSE/loss du run ÷ 20 pour comparer aux
+    runs bruts précédents. Les cellules de visualisation restent cohérentes (GT et prédiction issus
+    du même dataloader).
+  - **t=0..3 hors distribution** : le décodeur/encodeur ne les a jamais vus → en phase processeur et à
+    l'éval, les codes des frames initiaux (seed de rollout) sont OOD ; les premières prédictions d'un
+    rollout peuvent être dégradées. Si ça gêne à l'éval : évaluer avec un dataset config `min_id=4`
+    aussi (`pynop-eval`).
+  - **Durée estimée** phase 1 : ~4–10 h selon l'overhead de dataloading (69 ms/step en régime établi ;
+    le run précédent faisait ~280 ms/step avec loaders). Phases 2–3 plus coûteuses par step
+    (auto-décodage des B×T snapshots / rollout) — prévoir un run multi-jours pour les 3 phases.
+  - Les configs CLI (`model_INR_coral_*.json` + `training_PDEBench.json`) n'ont **pas** été modifiées :
+    si on repasse par le driver, appliquer les mêmes valeurs (min_id=4, scale=20, n_samples=400).
+
+  #### Prochaines étapes
+
+  - Relancer la phase 1 du notebook avec la nouvelle config ; surveiller `val_RMSE` (doit descendre
+    nettement sous ~0.8 en espace ×20 sur les premiers dizaines d'époques — sinon re-diagnostiquer)
+    et la cellule de visualisation auto-décodeur après le run.
+  - Si convergence : enchaîner phases 2–3 (mêmes `min_id`/`scale`) puis évaluer un rollout complet.
+
+  ### 37. INR phase 1 — test d'overfitting à `n_samples=40` : diagnostic du « plateau » et de la prédiction constante (notebook, run `INR_coral_20261104-185506`)
+
+ #### Demande
+
+Run relancé avec **`n_samples=40` volontaire** en pretraining (au lieu des 400 du fix §36) :
+critère « si le modèle n'arrive pas à overfitter un petit dataset, il n'a aucune chance sur un
+plus grand ». Symptômes observés : loss en plateau très tôt + la visualisation auto-décodeur
+(cellule phase 1) prédit « à peu près la même image » pour toutes les frames.
+
+ #### Ce que montrent les logs du run (300 époques, ~52 steps outer/époque ≈ 15,5 k updates)
+
+- **train RMSE** : 1.02 → 0.41 (ép. 5) → 0.19 (ép. 300). Le modèle **apprend** — pas de
+  stagnation à E[u²] comme avant §36. Le « plateau très tôt » = atteinte du plafond de qualité
+  du fit en ~5–10 époques, puis queue lente (0.22 → 0.19 sur les 250 dernières).
+- **val RMSE** : 1.04 → min **0.83 (ép. 4)** → **0.92 (ép. 300)** — la validation se
+  **dégrade** pendant l'entraînement (signature d'overfitting méta sur le pool étroit).
+- Amplitudes : std par sim sur t=4..50 homogène partout (0.046–0.060, médiane 0.051) → pas de
+  sim OOD en amplitude ; le gap val n'est pas un artefact d'échelle.
+
+ #### Probes sur le checkpoint entraîné (`/tmp/kilo/probe_*.py`, GPU, espace ×20)
+
+- **Atteinte du fit (GD lr=0.01 depuis z=0)** : frames train K=3 → RMSE 0.2–0.46 selon la frame
+  (R² ≈ 0.95 en moyenne — le « plateau » est le plafond de la boucle interne, pas une boucle
+  morte) ; sim val 0053 K=3 → **RMSE 0.85 (R² < 0)**, mais amélioration monotone avec K :
+  0.77 (K10), 0.66 (K20), 0.53 (K100) — le bassin OOD est plus dur/loin, pas inaccessible.
+- **Recuit du lr interne** (après K=3, lr→0.001 ×7..×20) : aucun gain sur train (point
+  stationnaire atteint à |z*|≈0.24 dès K≈3), léger gain val (0.85 → 0.76). Le plafond n'est pas
+  une oscillation de lr fixe.
+- **Adam interne** (lr 0.01/0.005/0.003, jusqu'à K=200) : **pire que le GD brut** partout
+  (train ~0.45 à K=200 vs 0.2 en GD K=3) — ne pas changer l'optimiseur interne.
+- **Redémarrages aléatoires** (|z₀|=1/3/5 + raffinement GD) : rien ne bat le bassin z=0 sur les
+  frames train → le minimum près de z=0 est le meilleur fit atteignable par cette famille.
+- **Capacité de la famille** (poids SIREN gelés, modulation libre optimisée directement, 3 k pas
+  Adam) : shifts seuls plafonnent à RMSE ~0.62/0.33 (frames t=5/t=20), scales+shifts ~0.52/0.21 —
+  la famille de modulation est le goulot, pas la boucle interne. Un SIREN **plein** (tous poids
+  libres, init fraîche) atteint R² ≈ 0.96 sur une frame en 5 k pas → les champs sont
+  représentables ; c'est l'espace de modulation qui borne la fidélité par fonction.
+
+ #### Conclusion — pas de bug : overfitting méta attendu à ce budget
+
+- L'architecture est **fidèle aux défauts officiels CORAL** (`coral/siren.py` vérifié en ligne) :
+  `modulate_scale=False, modulate_shift=True`, film net linéaire (`num_layers=1`) → famille de
+  modulation = sous-espace affine de 384 shifts (3 couches cachées × 128), quel que soit le code
+  plat 8192-d. Ce n'est pas un écart à la référence.
+- À `n_samples=40` (~5 % du budget outer CORAL, ~15 k updates vs ~310 k) : (a) le décodeur
+  devient « fitable » pour les 36 sims train (R² ≈ 0.95 en K=3 pas — l'overfit test **passe au
+  sens du protocole** : phase 1 n'est pas un fitting supervisé direct, c'est de la
+  méta-apprentissage de la fitabilité) ; (b) la fitabilité rapide ne généralise PAS aux sims non
+  vues (val R² < 0 en K=3) — comportement attendu d'un méta-apprentissage sur pool étroit, pas un
+  défaut du code. La cellule de visualisation phase 1 utilise une sim **val** (`val_ids[2]` =
+  0053) : c'est donc le cas non-vu qu'on regarde, et c'est là que ça doit être faible à ce budget.
+
+ #### Options (décision utilisateur — aucune n'a été appliquée)
+
+1. **Accepter la qualité phase 1 et valider le pipeline** : enchaîner phases 2–3 sur le petit
+   pool (peu coûteux) pour vérifier bout-en-bout, puis remonter à `n_samples=400` (§36).
+2. **Retrainer phase 1 au budget validé §36** (`n_samples=400`, ~176 k updates, ~4–10 h) — le
+   gap val devrait se réduire (diversité de tâches), c'est la voie CORAL.
+3. **Famille plus riche** (départ de la référence CORAL, retrain phase 1 requis) :
+   `film_num_layers≥2` (modulation non linéaire en z — aujourd'hui le code 8192-d est projeté
+   linéairement sur 384 directions) et/ou `modulate_scale=True`. À tester en A/B court avant un
+   run complet ; gain incertain (probe 5 : scales+shifts seulement marginalement mieux que shifts
+   seuls, mais avec des poids méta-entraînés pour shifts-only).
+
+ #### Gotchas de diagnostic (pour ne pas re-diagnostiquer)
+
+- Les métriques `RMSE_epoch`/`val_RMSE_epoch` du CSV sont sur **des lignes différentes** par
+  époque (fusionner par clé `epoch`) ; les lignes step ont des cellules vides.
+- Le sampler train du dataloader n'est **pas seedé** dans le notebook → `next(iter(loader))`
+  donne un batch différent à chaque run (les probes doivent prendre des indices explicites).
+- Dans une boucle GD « print par pas », le RMSE affiché au pas k est celui de z^{k−1} (avant
+  mise à jour) — calculer la métrique finale sur un decode frais de z* après les K mises à jour.
+
+  ### 39. INR phase 1 — run complet `n_samples=400` : stagnation val à ~0.83, hétérogénéité d'amplitude résiduelle du pool + bug d'échelle des visualisations (`notebooks/training_INR_coral_PDEBench.ipynb`)
+
+ #### Demande
+
+ Le dernier run lancé (post-§36/§37/§38 : `n_samples=400`, `film_num_layers=2`, interrompu à
+ l'époque 248/300 ≈ 143 k updates) « stagne toujours » et la visualisation auto-décodeur montre que
+ « le modèle prédit toujours la même image ». Vérifier les paramètres du notebook.
+
+ #### Diagnostic (preuves)
+
+ **Run analysé** : `INR_coral_20261104-235539/autoencoder` (249 époques, 575 steps/époque ≈ 143 k
+ updates ; n_decode_samples=32 confirmé par l'échelle de la loss à l'init).
+ - train RMSE : 1.71 → 0.57 — descente continue mais très lente (~0.0002/époque sur les 128 dernières).
+ - val RMSE : 1.63 → min **0.779 (ép. 10)** → 0.833 (ép. 248) — plate depuis l'époque ~10 avec légère
+   dégradation = overfitting lent du pool train. Le critère §36 (« descendre nettement sous ~0.8 sur les
+   premiers dizaines d'époques ») est atteint à la limite (0.78) puis plus rien.
+
+ **Bug de visualisation — cause directe du « même image »** : la cellule phase 1 chargeait la trajectoire
+ via `get_simulation_by_id` = données **BRUTES**, alors que le modèle est entraîné en espace ×20. Vérifié
+ empiriquement (checkpoint du run, frames t=10..17 de sim 0363) :
+ - cibles brutes (std 0.042) → corr hors diagonale entre prédictions = **+0.999**, RMSE ≈ 0.076 > std
+   (R² < 0) : K=3 pas de GD ne déplacent pas assez le code pour une cible 20× plus petite que la
+   distribution d'entraînement → image quasi identique pour toutes les frames. C'est ce qu'a vu l'utilisateur.
+ - cibles ×20 (espace training) → corr hors diagonale +0.995, **mais** les cibles elles-mêmes sont à 0.99
+   de corrélation (frames consécutifs d'une même trajectoire) — comportement normal, pas un bug.
+ - **Fix appliqué** : la cellule utilise désormais `val_dl.dataset.load_trajectory(sample_id)` (même
+   normalisation shift/scale que l'entraînement). Les cellules phases 2–3 consomment le même `traj` →
+   corrigées d'un coup.
+
+ **Hétérogénéité d'amplitude résiduelle du pool t≥4 — cause de la stagnation** : profil mesuré sur 20 sims
+ train (espace ×20). L'hypothèse §36 « bande homogène, std(t≥4) ∈ [0.041, 0.069] » était fausse pour les
+ temps tardifs :
+ - std croît de **0.8 (t=4..10) à ~2.5 (t≈100)** — facteur ~3 ; la moyenne dérive vers **-1.2** à t≥80.
+ - Part d'énergie du pool t≥4 : [4,20) ≈ 4.6 %, [20,50) ≈ 14 %, [50,80) ≈ 34 %, **[80,101) ≈ 47 %** —
+   ~81 % de l'énergie est dans les frames t≥50 (std ≥ 1.3).
+ - **Qualité par frame** (checkpoint du run, K=3 depuis z=0, les 2 canaux) : R² croît monotone avec
+   l'amplitude — t=6 : **R² ≈ 0** (+0.14 ch0 / −0.02 ch1), t=20 : 0.4–0.5, t=39 : 0.55–0.74, t=74 :
+   0.69–0.81, t=99 : **0.74–0.83**. Les frames bas-amplitude sont quasi ignorées par le méta-apprentissage
+   (loss outer sommée = pondérée en énergie), alors que §37 montre qu'un fit direct de la famille atteint
+   R²~0.55 dès t=5 → écart réel, pas un plafond de capacité.
+ - Cohérence des métriques : val RMSE loggée 0.83 reproduite par le step de validation du wrapper sur les
+   mêmes batches (0.80–0.82) et par probes frame à frame (~0.85 en moyenne).
+
+ **Ce qui n'est PAS la cause** :
+ - Budget/scheduler : val plate depuis l'époque ~10 → plus d'époques ne casseront pas le plafond (la LR
+   OneCycleLR est déjà tombée à ~7e-6 en fin de run ; CORAL ≈ 310 k updates vs nos 143 k, mais la
+   stagnation précède largement ce manque).
+ - Boucle interne : K=3→40 ne change rien (RMSE saturé dès K≈3), α>0.01 diverge — re-confirmé sur ce
+   checkpoint (§37).
+ - Effondrement du décodeur en une image unique : entre frames de sims différents, corr(pred_i,pred_j) ≈ 0
+   et |z*| ≈ 0.25 → le décodeur produit bien des images distinctes ; c'est la qualité qui est médiocre
+   (hors bug d'échelle ci-dessus).
+
+ #### Décision requise (aucun changement appliqué hors fix visualisation)
+
+ 1. **A — Standardisation par frame** (stats dataset `mean_t`/`std_t` par index temporel, calculées sur le
+    split train) : toutes cibles O(1) centrées → conditions CAVIA propres, garde tout le range t∈[4,100] ;
+    le modèle prédit des champs standardisés (dénormer à l'éval avec les stats connues). Changements code :
+    dataloader + notebook (+ eval si on veut des métriques en espace brut).
+ 2. **B — `max_id=50`** (config seule) : restaure la bande homogène d'origine §36 (std 0.8→1.34, ratio
+    énergie ~1.6) ; perd les temps tardifs pour le rollout phase 3. Retraining phase 1 (~4 h) pour valider
+    le diagnostic avant d'investir dans A.
+ 3. **C — Pondération relative de la loss** (poids `1/E[u²]` par échantillon, inner + outer) : garde l'espace
+    absolu ; déviation non testée de la convention CORAL.
+
+ Levier secondaire orthogonal (§37 option 3) : `modulate_scale=True` pour élargir la famille de modulation
+ (plafond R²~0.85–0.9 en shifts-only, même bien méta-entraîné).
+
+ #### Gotchas de diagnostic (pour ne pas re-diagnostiquer)
+
+ - Probes frame à frame : `decode_only(z, coords)` renvoie `(B, H*W, C)` — pour un champ `(C,H,W)` complet
+   utiliser `.reshape(1, H, W, -1).permute(0, 3, 1, 2)[0]` ; un `.reshape(H, W, -1).permute(2, 0, 1)[0]`
+   silencieux donne le **canal 0 seul** (et `[0]` sur `(C,H,W)` broadcaste mal si comparé à une cible 3-D).
+ - `get_simulation_by_id` (`notebooks/utils.py`) renvoie les données **brutes** — toute cellule qui l'utilise
+ pour alimenter un modèle doit appliquer la même normalisation que le dataloader (ou passer par
+ `dataset.load_trajectory`).
+
+### 40. INR — refonte mono-phase : encodeur explicite window/perceiver + décodeur à modulation locale (`pynop/models/INR.py`, `pynop/core/blocks.py`, `pynop/training/lightning_model.py`, `pynop/training/train.py`, `configs/`, `tests/`)
+
+**Contexte** : après les résultats négatifs du protocole multi-phasé (§31–§39 — stagnation CAVIA à
+E[u²], diagnostic final = reachabilité de la famille décodeur sous K pas de GD depuis z=0, Option C
+négative) et l'analyse du plafond de capacité du FiLM global (§29 : avec un FiLM global, la famille
+représentable est bornée par hidden×n_couches×{scale,shift}, **indépendant de M·d**), décision de
+refondre l'INR en entraînement direct mono-phase avec (a) un encodeur réseau explicite et (b) une
+modulation **locale** du décodeur qui lève le plafond K.
+
+#### Nouvelle architecture (`pynop/models/INR.py`)
+
+- **Encodeur `INREncoder`** — 2 modes (`encoder_mode`) :
+  - `"window"` (défaut config) : downsampling MSSWINNO-style — lifting linéaire par pixel
+    `(B,C,H,W) → (B,H·W,d)` + RMSNorm, PE adaptatif des coordonnées spatiales (mixer concat), puis
+    `WindowCrossAttention` sur une grille `window_grid=(nw_h,nw_w)` avec `m=window_queries` queries
+    locales par fenêtre → M = nw_h·nw_w·m² tokens. Config : 8×8, m=1 → M=64 (fenêtres 16×16 à res 128).
+  - `"perceiver"` : M queries globales apprenables `(1,M,d)` init `randn*0.02`, **sans PE**
+    (spécialisation par contenu, Perceiver canonique), cross-attention sur tous les tokens spatiaux.
+  - Sortie des deux modes : M tokens × d ordonnés **row-major** sur la grille latente 2-D `latent_grid`
+    (window : gh=nw_h·m ; perceiver : carré √M ou explicite) — récupérable pour RoPE dynamique et PE du
+    décodeur. Contraintes vérifiées à la construction (`ValueError` si grille/token counts incohérents) +
+    `ValueError` au forward si résolution non divisible par `window_grid`.
+- **Dynamique** : stack de `num_blocks` × `TransformerBlock` unifiés en espace token (B, M, d), RoPE
+  optionnel (`dynamics_rope`, coordonnées des cellules latentes dans [-1,1]² via `_latent_coords`).
+- **Décodeur — modulation locale** (`SirenBlock(modulation="local")`, `core/blocks.py`) : style Perceiver.
+  Pour chaque point de requête x_q (grille H×W) : cross-attention Q=PE(x_q), K/V=z (les M tokens,
+  projetés en d) → code local c(x_q) ∈ ℝ^d ; FiLM sur ce code local à travers le backbone SIREN
+  (`film_hidden_dim`, `film_num_layers` — même `LatentToModulation` que §29 mais appliqué **par point**).
+  La modulation varie donc par point via c(x_q) → lève le plafond K du FiLM global (§29) : la capacité est
+  liée à M·d via le champ de modulations spatial. Contrainte `token_dim % (2*in_ch)==0` ; head FiLM init
+  `trunc_normal(1e-2)` + biais nul → modulation ≈ identité au départ (stabilité d'init).
+- Invariance de résolution conservée : encodeur divisibilité par fenêtre, décodeur sur coordonnées
+  normalisées [-1,1]².
+
+#### Simplification entraînement — mono-phase standard
+
+- L'INR s'entraîne comme n'importe quel modèle du dépôt via `MultiStepNOModel` (fenêtrage temporel,
+  curriculum AR, losses configurées DWMSE+Spectral+Sobolev) — plus de wrapper dédié, plus de protocole
+  multi-phasé, plus d'autodécodage. Config unique : `configs/model_INR.json` + `training_PDEBench.json`,
+  driver classique `python -m pynop.training.train ... [--pretrain]`.
+
+#### Suppressions (nov. 2026)
+
+Classe `CoralINR` ; wrappers `INRModel`/`CoralINRModel` + dispatch `_is_inr`/`_is_coral_inr`
+(`lightning_model.py`, `train.py`) ; module `pynop/training/train_inr.py` + entry point
+`pynop-train-inr` + flag `--phases` (+ re-export PEP 562) ; configs `model_INR_coral_*` /
+`model_INR_classical_*` / `training_INR*.json` ; notebooks `training_INR_{coral,classical}_PDEBench.ipynb` ;
+`scripts/diag_inr_autodecode.py` ; `tests/test_coral_inr.py`. ⚠️ **Breaking** : les checkpoints INR/CoralINR
+anciens (attention Galerkin, encodeur auto-décodage) ne se chargent plus — runs expérimentaux, acceptable.
+
+#### Validations
+
+- **43 tests unitaires** (`tests/test_inr_model.py` + `tests/test_siren_block.py`) : encodeurs window/perceiver
+  (shapes, ordering row-major via tagger de tokens, invariance résolution, erreurs), dynamique RoPE, décodeur
+  local mode (structure, shapes, identité à token nul, flux gradients, erreurs), modèle complet (build, forward,
+  cond, backward). Suite complète : **416 passed**.
+- **Smoke GPU PDEBench RD** (`configs/model_INR.json`, pool 8 sims, 2 époques, AR≤4) : build 1.4 M params,
+  ~4.7 it/s sur A6000 ; loss epoch avg 1.54 → 0.96, RMSE_epoch 2.1e-3 → 1.9e-3 ; `last.ckpt` sauvegardé.
+  Eval rollout complet (`pynop-eval`, split val) : chargement strict OK, R²=0.51 / nRMSE=0.64 après ~126 pas —
+  drift AR attendu le long de la trajectoire (nRMSE 0.09 @t=10 → 0.80 @t=49).
+
+#### Décisions & gotchas
+
+- **Pourquoi abandonner le méta-apprentissage** : le goulot identifié §39 n'est pas l'entraînement mais la
+  reachabilité de la famille décodeur sous K pas GD depuis z=0 — un encodeur réseau entraîné end-to-end
+  contourne ce problème (les codes ne sont plus optimisés par GD interne, ils sont prédits) et supprime le
+  coût VRAM CAVIA (~0.65 GB/sample à 128²). L'historique complet des diagnostics reste dans §34–§39.
+- **Modulation locale vs globale** : la variante globale (port CORAL, `modulation="global"`) est conservée
+  dans `SirenBlock` pour compatibilité/ablation ; l'INR utilise `"local"`. Coût local : cross-attn
+  O(M·d+d²) par point de requête (~25 % du SIREN à 128²/M=64/d=128) + FiLM head partagé.
+- **Utilitaires conservés sans consommateur** : `SnapshotDataset`/`snapshot_mode=True` et le mode slices
+  aléatoires (`n_slices`) de `build_dataloaders` (§35) restent fonctionnels et testés — plus aucun modèle du
+  dépôt ne les consomme après la refonte.
+- **Prochaine étape** : entraînement réel PDEBench (protocole standard), A/B encodeur `"window"` vs
+  `"perceiver"`, comparaison R²/nRMSE aux autres modèles du dépôt sur le même dataset.
+

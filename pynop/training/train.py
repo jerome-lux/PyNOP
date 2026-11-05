@@ -77,7 +77,7 @@ TrainingConfig.json
         },
         "losses": [                      # ordered list; weights match by position
             {"name": "DWMSELoss"},
-            {"name": "SpectralLoss", "params": {"beta": 2}},
+            {"name": "SpectralLoss"},
             {"name": "SobolevLoss",  "params": {"l1": 1.0, "l2": 1.0}}
         ],
         "optimizer": {                   # torch.optim class name + constructor kwargs
@@ -127,6 +127,13 @@ Phase parameters (both sections use the same keys):
 * ``n_samples``     — number of train simulations used (``null`` = all); with
   native splits it truncates the train pool in stable file order, so two-phase
   protocols keep their nesting property.
+* ``n_slices`` / ``n_val_slices`` — **random-slice mode** (INR autoencoder /
+  encoder stages): presence of ``n_slices`` selects a slice dataloader instead of
+  windowed data — each training epoch draws a fresh without-replacement subset of
+  ``n_slices`` frames from the full pool of all frames in ``[min_id, max_id]``
+  across all split trajectories (omit ``n_samples`` to use **all** of them);
+  validation uses a fixed seeded subset of ``n_val_slices`` frames (default:
+  ``n_slices``). See :func:`pynop.dataloader.build_dataloaders`.
 * ``split_ratio``   — optional per-phase override of the dataset split.
 * ``lr``            — learning rate (OneCycleLR maximum LR, optimizer base LR).
 * ``max_epochs``    — number of epochs for this phase.
@@ -163,6 +170,15 @@ Other options: ``--resume PATH`` performs a full Lightning resume from a
 checkpoint (optimizer/scheduler/epoch restored); ``--init-from PATH`` loads
 only the model weights from a previous run's ``last.ckpt`` (fresh optimizer —
 the phase-1 -> phase-2 warm start of the notebooks).
+
+The feedforward INR (:class:`~pynop.models.INR.INR`) is a standard supervised operator
+(``forward(x, cond=None) -> field`` — encoder → latent dynamics → local-modulated SIREN
+decoder), so it trains with the same two-phase protocol as every other model:
+
+    python -m pynop.training.train configs/model_INR.json configs/training_PDEBench.json [--pretrain]
+
+The input window ``(B, n_slices * C, H, W)`` is consumed by the encoder as
+``in_channels = n_slices * C`` channels (same convention as the other NO configs).
 
 The module contains no visualization or evaluation code: it trains, logs and
 saves checkpoints only.
@@ -207,6 +223,7 @@ from .lightning_model import (
     DeepONetModel,
     MultiStepNOModel,
     TrainingConfig,
+    _is_deeponet,
 )
 
 __all__ = [
@@ -550,17 +567,13 @@ def build_training_config(shared: dict, losses: list, input_steps: int, phase_cf
         start_autoregressive=phase_cfg.get("start_AR"),
         final_autoregressive=phase_cfg.get("final_AR"),
         min_autoregressive_steps=int(phase_cfg.get("min_AR_steps", 0)),
-        max_autoregressive_steps=int(phase_cfg["max_AR_steps"]),
+        # Optional: non-windowed phases (INR autoencoder/encoder, slice mode) have no AR
+        # rollout, so the key may be absent — default 0 matches TrainingConfig's own default.
+        max_autoregressive_steps=int(phase_cfg.get("max_AR_steps", 0)),
         detach_grad_steps=int(shared.get("detach_grad_steps", 4)),
         loss_fn=losses,
         loss_weights=shared.get("loss_weights", 1.0),
         derivative_loss_weight=float(shared.get("derivative_loss_weight", 1.0)),
-        ortho_loss_weight=float(shared.get("ortho_loss_weight", 0.0)),
-        ortho_warmup_epochs=int(shared.get("ortho_warmup_epochs", 1)),
-        ortho_loss_type=str(shared.get("ortho_loss_type", "soft")),
-        ortho_lambda_diag=float(shared.get("ortho_lambda_diag", 0.0)),
-        ortho_lambda_offdiag=float(shared.get("ortho_lambda_offdiag", 1.0)),
-        ortho_n_samples=int(shared.get("ortho_n_samples", 1024)),
         predict_derivative=bool(shared.get("predict_derivative", True)),
         noise_level=float(shared.get("noise_level", 0.0)),
         time_normalization=float(shared.get("time_normalization", 1.0)),
@@ -808,7 +821,6 @@ def run_training(
     training_cfg = load_json(training_config_path)
 
     # ------------------------------------------------------------------ setup
-    phase_name, phase_cfg = select_phase(training_cfg, pretrain)
     ds_cfg = training_cfg.get("dataset")
     if not isinstance(ds_cfg, dict):
         raise KeyError('TrainingConfig must contain a "dataset" section.')
@@ -825,9 +837,16 @@ def run_training(
     model_name = str(model_cfg.get("name") or model_cfg["model"])
     model = build_model(model_cfg)
     n_params = sum(p.numel() for p in model.parameters())
+
+    # ------------------------------------------------------------------ phase section selection
+    phase_name, phase_cfg = select_phase(training_cfg, pretrain)
+
     print(f"Model: {type(model).__name__} ({n_params / 1e6:.2f} M params), run name '{model_name}', phase '{phase_name}'")
 
     # ------------------------------------------------------------------ data
+    # Data mode is resolved in build_dataloaders: an "n_slices" key in the phase section
+    # selects random-slice sampling (diverse frames across all trajectories); otherwise
+    # windowed data is used (AR rollouts).
     train_loader, val_loader, window_size = build_dataloaders(ds_cfg, phase_cfg, input_steps)
     max_epochs = int(phase_cfg["max_epochs"])
     total_steps = max_epochs * len(train_loader)
@@ -846,9 +865,11 @@ def run_training(
     scheduler_config = build_scheduler_config(base_scheduler, phase_lr=lr, total_steps=total_steps, steps_per_epoch=steps_per_epoch)
 
     # ------------------------------------------------------------------ lightning module
-    if hasattr(model, "branchnet") and hasattr(model, "trunknet"):
+    if _is_deeponet(model):
         lightning_model = DeepONetModel(model=model, optimizer=optimizer, train_config=train_config, scheduler_config=scheduler_config)
     else:
+        # All other models (including the feedforward INR — a standard supervised operator
+        # with forward(x, cond=None)) use the generic multi-step wrapper.
         lightning_model = MultiStepNOModel(model=model, optimizer=optimizer, train_config=train_config, scheduler_config=scheduler_config)
 
     # ------------------------------------------------------------------ run directory / bookkeeping
@@ -882,6 +903,9 @@ def run_training(
             "delta_ts": phase_cfg.get("delta_ts"),
             "min_id": phase_cfg.get("min_id", 0),
             "max_id": phase_cfg.get("max_id"),
+            # Random-slice mode (INR autoencoder / encoder stages): slices per epoch.
+            "n_slices": phase_cfg.get("n_slices"),
+            "n_val_slices": phase_cfg.get("n_val_slices"),
             "n_samples_used": len(train_loader.dataset.sample_ids) + len(val_loader.dataset.sample_ids),
         },
         "train_ids": list(train_loader.dataset.sample_ids),
@@ -976,6 +1000,13 @@ def run_training(
 def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
     """Parse the command-line arguments.
 
+    Usage::
+
+        pynop.train MODEL.json TRAINING.json [--pretrain] ...
+
+    (``--pretrain`` selects the ``"pretraining"`` section of the training config;
+    default is ``"fulltraining"``.)
+
     Args:
         argv: Argument list (defaults to ``sys.argv[1:]``).
 
@@ -990,27 +1021,34 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
         ),
         formatter_class=argparse.ArgumentDefaultsHelpFormatter,
     )
-    parser.add_argument("model_config", type=Path, help="Path to ModelConfig.json (model class + constructor params).")
-    parser.add_argument("training_config", type=Path, help="Path to TrainingConfig.json (dataset, losses, phases).")
+    parser.add_argument(
+        "model_config", type=Path, nargs="?", default=None,
+        help="Path to ModelConfig.json (model class + constructor params).",
+    )
+    parser.add_argument(
+        "training_config", type=Path, nargs="?", default=None,
+        help="Path to TrainingConfig.json (dataset, losses, phases).",
+    )
     parser.add_argument(
         "--pretrain",
         action="store_true",
         help='Use the "pretraining" section of the training config (default: "fulltraining").',
     )
+    # --- shared options -----------------------------------------------------------------
     parser.add_argument("--device", choices=["auto", "cuda", "cpu"], default="auto", help="Compute device.")
     parser.add_argument("--output-root", type=Path, default=None, help="Override output.root from the training config.")
     parser.add_argument(
         "--resume",
         type=Path,
         default=None,
-        help="Full Lightning resume from a checkpoint (e.g. <logdir>/last.ckpt): optimizer/scheduler/epoch restored.",
+        help="[single-phase] Full Lightning resume from a checkpoint (e.g. <logdir>/last.ckpt): optimizer/scheduler/epoch restored.",
     )
     parser.add_argument(
         "--init-from",
         dest="init_from",
         type=Path,
         default=None,
-        help="Load only the model weights from a previous run's checkpoint (fresh optimizer; phase-1 -> phase-2 warm start).",
+        help="[single-phase] Load only the model weights from a previous run's checkpoint (fresh optimizer; phase-1 -> phase-2 warm start).",
     )
     return parser.parse_args(argv)
 
@@ -1023,8 +1061,16 @@ def main(argv: Optional[Sequence[str]] = None) -> Path:
 
     Returns:
         The run log directory.
+
+    Raises:
+        SystemExit: On incomplete argument combinations.
     """
     args = parse_args(argv)
+
+    if args.model_config is None or args.training_config is None:
+        raise SystemExit(
+            "Both MODEL_CONFIG.json and TRAINING_CONFIG.json are required as positional arguments."
+        )
     return run_training(
         model_config_path=args.model_config,
         training_config_path=args.training_config,

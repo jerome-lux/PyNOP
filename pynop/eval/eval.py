@@ -404,6 +404,7 @@ def build_eval_module(model_cfg: dict, training_cfg: dict, phase_name: str):
     if _is_deeponet(model):
         lightning_model = DeepONetModel(model=model, train_config=train_config)
     else:
+        # All other models (including the feedforward INR — a standard supervised operator).
         lightning_model = MultiStepNOModel(model=model, train_config=train_config)
 
     model_name = str(model_cfg.get("name") or model_cfg["model"])

@@ -18,6 +18,11 @@
             1e4,
             1e4
         ],
+        "ae_loss_weights": [
+            1.0,
+            1.0,
+            1.0
+        ],
         "temporal_weighting": 1.1,
         "detach_grad_steps": 40,
         "derivative_loss_weight": 1.0,
@@ -30,10 +35,7 @@
             "name": "DWMSELoss"
         },
         {
-            "name": "SpectralLoss",
-            "params": {
-                "beta": 2
-            }
+            "name": "SpectralLoss"
         },
         {
             "name": "SobolevLoss",
