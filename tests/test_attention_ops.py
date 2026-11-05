@@ -7,7 +7,7 @@ Covers:
 - Attention (standard SDPA, used by TransformerBlock)
 - ComplexAttention (Hermitian product)
 - TransformerBlock integration (with/without RoPE)
-- Model compatibility: LatentNO, ITLNO, LatentGalerkin, LatentTransolver, SwinNO, UNO
+- Model compatibility: LatentNO, LatentGalerkin, LatentTransolver, SwinNO, UNO
 """
 import math
 import torch
@@ -485,17 +485,6 @@ class TestModelCompatibility:
         x = torch.randn(1, 1, 16, 16)
         self._check_model(model, x, "LatentNO")
 
-    def test_itlno(self):
-        """ITLNO uses TransformerBlock → Attention.
-
-        Default config (kernel_context=True, latent_rope=True, no cond) has no dead parameters:
-        the branch generator / kernel mixing were removed and the basis is conditioned globally.
-        """
-        from pynop.models.LNO import ITLNO
-        model = ITLNO(in_channels=1, out_channels=1, modes=(4, 4), hidden_channels=32, num_blocks=2, num_heads=4)
-        x = torch.randn(1, 1, 16, 16)
-        self._check_model(model, x, "ITLNO")
-
     def test_latentgalerkin_galerkin(self):
         """LatentGalerkin with latent_attention='galerkin' → GalerkinTransformerBlock."""
         from pynop.models.LNO import LatentGalerkin
@@ -559,88 +548,3 @@ class TestModelCompatibility:
         )
         x = torch.randn(1, 1, 16, 16)
         self._check_model(model, x, "UNO")
-
-
-# =============================================================================
-# ITLNO latent RoPE (rotary PE on the m1 x m2 mode grid inside attention blocks)
-# =============================================================================
-
-
-class TestITLNOLatentRoPE:
-    """ITLNO positions its latent modes with a 2-D rotary embedding by default.
-
-    ``latent_rope=True`` (default): each latent TransformerBlock owns an
-    AdaptiveRoPE2D driven by the absolute mode-grid coordinates; no additive PE
-    is added to the latent tokens. ``latent_rope=False`` restores the legacy
-    additive MLP positional encoding path.
-    """
-
-    def _make(self, **kwargs):
-        from pynop.models.LNO import ITLNO
-
-        params = dict(in_channels=2, out_channels=1, modes=(4, 4), hidden_channels=32, num_blocks=2, num_heads=4)
-        params.update(kwargs)
-        return ITLNO(**params)
-
-    def test_rope_enabled_by_default(self):
-        """Default build wires a rotary embedding into every latent block and drops the legacy additive PE."""
-        model = self._make()
-        assert model.latent_rope is True
-        for op in model.ops:
-            assert op.rope is not None, "latent block missing its AdaptiveRoPE2D"
-        assert not hasattr(model, "latent_pe"), "legacy latent_pe must be absent when rope is on"
-
-    def test_legacy_additive_path(self):
-        """latent_rope=False restores the additive MLP PE and plain (rope-less) blocks."""
-        model = self._make(latent_rope=False)
-        assert model.latent_rope is False
-        for op in model.ops:
-            assert op.rope is None, "legacy path must not build a rotary embedding"
-        assert hasattr(model, "latent_pe"), "legacy latent_pe must exist when rope is off"
-
-    def test_forward_backward_both_paths(self):
-        """Both paths run forward + backward with finite outputs and no dead params."""
-        x = torch.randn(1, 2, 16, 16)
-        for rope in (True, False):
-            model = self._make(latent_rope=rope)
-            model.train()
-            y = model(x)
-            assert torch.isfinite(y).all(), f"latent_rope={rope}: non-finite output"
-            loss = (y**2).mean()
-            loss.backward()
-            # Default config has no expectedly-dead parameters.
-            dead = [n for n, p in model.named_parameters() if p.requires_grad and p.grad is None]
-            assert not dead, f"latent_rope={rope}: dead params {dead}"
-
-    def test_rope_changes_output_vs_legacy(self):
-        """With identical weights the rope and legacy paths must produce different outputs (RoPE is active)."""
-        torch.manual_seed(0)
-        m_rope = self._make(latent_rope=True)
-        m_add = self._make(latent_rope=False)
-        # Copy every shared weight from the rope model; latent_pe.* stays at its own init.
-        m_add.load_state_dict({k: v.clone() for k, v in m_rope.state_dict().items()}, strict=False)
-
-        x = torch.randn(1, 2, 16, 16)
-        with torch.no_grad():
-            o_rope = m_rope(x)
-            o_add = m_add(x)
-        rel = (o_rope - o_add).norm() / o_rope.norm()
-        assert rel > 1e-6, "rope and legacy paths give identical outputs — RoPE not applied"
-
-    def test_non_square_mode_grid(self):
-        """Non-square m1 x m2 grids work (4-D coords disambiguate the per-axis Nyquist band)."""
-        model = self._make(modes=(2, 8))
-        x = torch.randn(1, 2, 16, 16)
-        y = model(x)
-        assert torch.isfinite(y).all()
-
-    def test_head_dim_validation(self):
-        """head_dim must be divisible by 4 for the 2-D RoPE (clear error otherwise)."""
-        with pytest.raises(ValueError, match="divisible by 4"):
-            self._make(hidden_channels=24)  # head_dim = 24 // 4 = 6
-
-    def test_rope_kwargs_passthrough(self):
-        """latent_rope_kwargs reach the AdaptiveRoPE2D of every latent block."""
-        model = self._make(latent_rope_kwargs={"base": 8.0})
-        for op in model.ops:
-            assert op.rope.base == 8.0

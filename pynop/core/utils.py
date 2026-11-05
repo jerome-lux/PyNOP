@@ -158,8 +158,8 @@ def init_kernel_from_data(x: torch.Tensor, M: int) -> torch.Tensor:
     SVD then yields the dominant *spatial* patterns as left singular vectors.
     The top-``M`` of them form an orthonormal basis of the data's principal
     subspace — a natural starting point for a learned integral-transform
-    kernel (e.g. :class:`~pynop.models.LNO.ITLNO`), where it is refined by an
-    orthogonality regularizer during training.
+    kernel, where it can be refined by an orthogonality regularizer during
+    training (see :func:`pynop.core.loss.orthogonality_loss`).
 
     If ``M`` exceeds the numerical rank of the data matrix, the basis is
     completed with random vectors orthogonal to the data span (drawn from the

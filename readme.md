@@ -28,7 +28,6 @@ tests/             # pytest suite
 | **FNO** | `models/FNO.py` — `FNO` | Fourier Neural Operator (Li et al. 2021): lifting → stack of spectral blocks `[norm] → spectral_conv → [activation] → pointwise(1×1) → + shortcut` → projection. Three interchangeable spectral convolutions (`standard`, `separable`, **Tucker** factorization), optional fixed/trainable positional encoding, and an optional local high-pass branch in parallel with the shortcut. Resolution-invariant (effective modes = min(configured, available)). |
 | **SwinNO / MultiscaleSWINNO** | `models/SWIN.py` — `SwinNO`, `MultiscaleSWINNO` | Windowed-attention operators. `SwinNO`: full-resolution stack of adaptive Swin blocks (the number of windows is fixed, the window size is derived from the grid → resolution invariance). `MultiscaleSWINNO`: encoder/decoder with a cross-attention pooling bottleneck (`WindowCrossAttention` + `BlockCrossAttentionUpsampler`) — it keeps its bottleneck even at a single scale. |
 | **UNO** | `models/UNO.py` — `UNO` | U-Net Neural Operator: symmetric Swin-style encoder/decoder with first-class skip connections (`"add"` or `"concat"` fusion) and a global transformer bottleneck; resolution-invariant. |
-| **ITLNO** | `models/LNO.py` — `ITLNO` | Latent operator in the learned-integral-transform domain: forward transform with learned bases, self-attention on the transformed coefficients (real bases), inverse transform. Optional local branch (`n_local_conv`). |
 | **LatentGalerkin** | `models/LNO.py` — `LatentGalerkin` | Projects spatial features onto a small set of latent tokens via Galerkin cross-attention, refines them with transformer blocks (adaptive Nyquist PE), and decodes back to the grid. Optional local branch. |
 | **LatentTransolver** | `models/LNO.py` — `LatentTransolver` | Projects to a reduced latent space once via Transolver-3 slicing, applies self-attention blocks in the latent space, then deslices (the transform is not repeated at every layer). Optional local branch. |
 | **LNO / TLNO** | `models/LNO.py` — `LatentNO` | Transformer-based Latent Neural Operator (reference: `L-I-M-I-T/LatentNeuralOperator`). |
@@ -53,7 +52,7 @@ python -m pynop.training.train configs/model_FNOvanilla.json configs/training_PD
 
 * **Model config** (`configs/model_<name>.json`): `{"name", "model": "<class name>", "params": {...}}`.
   String activation names (e.g. `"GELU"`) are resolved automatically; tuples may be written as lists.
-  One ready-made file exists per model of the notebooks (FNOvanilla, tuckerFNO, ITLNO, LNO,
+  One ready-made file exists per model of the notebooks (FNOvanilla, tuckerFNO, LNO,
   LatentGalerkin, SwinNO, MSSwinNO_1stage, MSSwinNO, Transolver_linear, Transolver3).
 * **Training config** (`configs/training_PDEBench.json`): dataset section with a `"type"` key —
   `"pdebench"`, `"custom"`, `"ayz2"`, `"thewell"` or `"npy"` (see `pynop/dataloader/`) — plus path,

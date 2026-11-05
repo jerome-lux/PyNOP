@@ -376,7 +376,7 @@ class SobolevLoss(nn.Module):
         lap_kernel = torch.tensor([[0, 1, 0], [1, -4, 1], [0, 1, 0]], dtype=pred.dtype, device=pred.device)
         lap_kernel = lap_kernel.view(1, 1, 3, 3).repeat(pred.shape[1], 1, 1, 1)
 
-        # On utilise circular pour des domaines périodiques ou replicate sinon
+        # 'replicate' padding (use mode="circular" instead for periodic domains)
         pred_lap = F.conv2d(F.pad(pred, (1, 1, 1, 1), mode="replicate"), lap_kernel, groups=pred.shape[1])
         target_lap = F.conv2d(F.pad(target, (1, 1, 1, 1), mode="replicate"), lap_kernel, groups=target.shape[1])
 
@@ -425,7 +425,7 @@ class MMDLoss(nn.Module):
     def forward(self, z, prior=None):
         """
         z: [batch, modes, hidden_channels] ou [batch, latent_dim]
-        prior: échantillons N(0,1) de même taille que z, ou None pour génération auto
+        prior: N(0,1) samples of the same size as z, or None for automatic generation
         """
         batch_size = z.shape[0]
         z_flat = z.view(batch_size, -1)  # [batch, latent_dim]
@@ -639,39 +639,40 @@ def orthogonality_loss_sampled(
     lambda_diag: float = 1.0,
     lambda_offdiag: float = 1.0,
 ) -> torch.Tensor:
-    """
-    Estimates the orthogonality loss || K^T K - I_M ||^2_F using a random
-    subset of n_samples rows out of N, sampled fresh at each call.
+    """Sampled (stochastic) estimate of the basis-orthogonality loss.
 
-    The sampled Gram matrix is rescaled by ``N / n_samples``, which makes it an
-    unbiased estimator of the full Gram matrix (each row enters with probability
-    ``n_samples / N``). The loss is then computed on that estimate, so its
-    expectation equals the exact hard loss plus a positive variance term — the
-    sampling noise acts as a mild stochastic regularizer and shrinks like
-    O(1 / n_samples) (measured ~1-2 % relative std for s = 1024 out of N = 16384).
+    Estimates the Gram matrix ``K^T K`` from a random subset of ``s`` rows out
+    of N, rescaled by ``N / s`` so that it is an unbiased estimator of the full
+    Gram matrix (each row enters with probability ``s / N``). The loss is then
+    computed on that estimate: its expectation equals the exact hard loss plus
+    a positive variance term — the sampling noise acts as a mild stochastic
+    regularizer and shrinks like O(1 / s) (measured ~1-2 % relative std for
+    s = 1024 out of N = 16384).
 
-    Cost is O(n_samples * M²) instead of O(N * M²).
+    Cost is O(s * M^2) instead of O(N * M^2), which matters when the basis is
+    evaluated on a large physical grid.
+
+    The reduction matches :func:`orthogonality_loss_soft`: diagonal and
+    off-diagonal blocks are averaged separately (over B*M and B*M*(M-1) slots
+    respectively). Note this differs from the Frobenius-sum reduction of
+    :func:`orthogonality_loss`, so with equal weights the magnitude is not
+    directly comparable to the hard loss.
 
     Args:
-        kernel:    Tensor of shape (B, N, M), where B is the batch size,
-                 N the number of physical evaluation points,
-                 and M the number of retained modes.
+        kernel: Tensor of shape (B, N, M), where B is the batch size,
+            N the number of physical evaluation points, and M the number of
+            retained modes.
         n_samples: Number of rows to sample; clamped to ``min(n_samples, N)`` —
-                 with ``n_samples >= N`` the loss equals the exact hard loss.
+            with ``n_samples >= N`` the Gram estimate is exact.
         lambda_diag: Weight on the diagonal (unit-norm) term. With a
-            per-mode-normalized forward transform (ITLNO default,
-            ``transform_normalization="mode"``) the effective basis is
-            unit-norm by construction — set this to 0 so only inter-mode
-            orthogonality is penalized.
+            per-mode-normalized forward transform (e.g. ``transform_normalization="mode"``)
+            the effective basis is unit-norm by construction — set this to 0 so only
+            inter-mode orthogonality is penalized.
         lambda_offdiag: Weight on the off-diagonal (orthogonality) term.
 
     Returns:
-        Scalar loss, batch-averaged. With equal weights the reduction matches
-        :func:`orthogonality_loss` (hard); with distinct weights each block is
-        averaged separately as in :func:`orthogonality_loss_soft`.
+        Scalar loss, batch-averaged per block as described above.
     """
-    if n_samples < 1:
-        raise ValueError(f"n_samples must be >= 1, got {n_samples}")
     B, N, M = kernel.shape
     s = min(int(n_samples), N)
     idx = torch.randperm(N, device=kernel.device)[:s]
@@ -679,12 +680,13 @@ def orthogonality_loss_sampled(
     gram = torch.bmm(k_sub.transpose(-1, -2), k_sub) * (N / s)  # unbiased estimate of K^T K
 
     target = torch.eye(M, device=kernel.device, dtype=kernel.dtype)
-    diff = gram - target.unsqueeze(0)
+    diff = gram - target.unsqueeze(0)  # (B, M, M)
 
-    if lambda_diag == lambda_offdiag:
-        return (diff**2).sum(dim=(-2, -1)).mean()
+    # Diagonal: || diag(G) - I ||^2 averaged over B and M slots
+    loss_diag = diff.diagonal(dim1=-2, dim2=-1).pow(2).mean()
 
-    eye_mask = torch.eye(M, device=kernel.device, dtype=torch.bool).unsqueeze(0)
-    loss_diag = (diff[eye_mask.expand_as(diff)] ** 2).mean()
-    loss_offdiag = (diff[~eye_mask.expand_as(diff)] ** 2).mean()
+    # Off-diagonal: || offdiag(G) ||^2 averaged over B and M*(M-1) slots
+    eye_mask = torch.eye(M, device=kernel.device, dtype=torch.bool)
+    loss_offdiag = diff[:, ~eye_mask].pow(2).mean()
+
     return lambda_diag * loss_diag + lambda_offdiag * loss_offdiag
