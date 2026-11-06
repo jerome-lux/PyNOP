@@ -4,12 +4,31 @@
     "params": {
         "in_channels": 20,
         "out_channels": 2,
-        "grid_resolutions": [[16, 16]],
-        "enc_num_windows": [null],
-        "dec_num_windows": [[16, 16]],
-        "model_dim": [128, 256],
+        "grid_resolutions": [
+            [
+                16,
+                16
+            ]
+        ],
+        "enc_num_windows": [
+            null
+        ],
+        "dec_num_windows": [
+            [
+                16,
+                16
+            ]
+        ],
+        "model_dim": [
+            256,
+            256
+        ],
         "num_heads": 4,
         "mlp_factor": 2,
+        "enc_repeats": [
+            4
+        ],
+        "upscaler_type": "ciao",
         "activation": "GELU",
         "rmsnorm": true
     }

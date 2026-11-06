@@ -21,7 +21,7 @@ itérative, sur la branche `dev`.
 | Modèle | Fichier | Statut |
 |---|---|---|
 | **DeepONet** | `pynop/models/deeponet.py` | ✅ Corrigé (IndexError/AttributeError/NotImplementedError via `nn.Sequential`, logique `scale` flexible, docstrings raw strings) |
-| **SwinNO / MultiscaleSWINNO** | `pynop/models/SWIN.py` | ✅ Nettoyé + validé (§3) |
+| **SwinNO / MultiscaleSWINNO** | `pynop/models/SWIN.py` | ✅ Nettoyé + validé (§3) ; **option `CiaoSRUpsampler`** : MSSWINNO `upscaler_type="block"`(défaut)/`"ciao"` par stage du décodeur, SwinNO head optionnel `ciao_head=True` (1:1, input comme shortcut — pas d'upsampling car pas de downsampling) ; rétro-compatible par défaut (§42) |
 | **UNO** (U-Net Neural Operator) | `pynop/models/UNO.py` | ✅ U-Net multi-échelle avec skips first-class, fusion `"add"`/`"concat"`, bottleneck transformer global, invariance de résolution (§13) |
 | **LNO (`LatentNO`)** | `pynop/models/LNO.py` | ⚠️ Architecture correcte, mais **ne s'entraîne pas bien** — cause identifiée : *setup d'entraînement*, pas l'init (§4) |
 | **LatentGalerkin** | `pynop/models/LNO.py` | ✅ Analysé + bugs corrigés (PE, RoPE, activation) + **branche locale** ajoutée (§5, §7) |
@@ -34,7 +34,7 @@ itérative, sur la branche `dev`.
 | ~~**CoralINR**~~ (protocole CORAL) | ~~`pynop/models/INR.py`~~ | ❌ **Supprimé (nov. 2026)** — classe `CoralINR`, wrapper `CoralINRModel`, dispatch `_is_coral_inr`, configs `model_CoralINR_*.json` retirés lors de la refonte INR mono-phase ; le protocole CORAL (arXiv:2306.07266) et ses résultats négatifs (stagnation CAVIA, §34–§39) restent documentés dans `docs/session-notes.md` |
 | **UNet** (classique) | `pynop/models/unet.py` | ✅ Réécrit : U-Net classique (non-NO) validé — 4 blocs acceptés, PatchEmbed option, bottleneck transformer (PE **ou** RoPE) (§8) |
 | **Resnet** (classique) | `pynop/models/resnet.py` | ✅ Unifiée : `block_type="basic"`/`"bottleneck"` + `bottleneck_ratio` + `se` ; `Resnetb` supprimé ; `resnet18`/`34`/`50`/`resnext50` fonctionnent (§11) |
-| **Blocs communs** | `pynop/core/blocks.py`, `pynop/core/ops.py` | Blocs Swin déplacés ici ; **`TransformerBlock` unifié** avec option RoPE (`AdaptiveRoPE2D`) (§9, §10) ; **`SirenBlock` vérifié + modulation FiLM** (port CORAL, init finale alignée sur la référence SIREN) (§29) |
+| **Blocs communs** | `pynop/core/blocks.py`, `pynop/core/ops.py` | Blocs Swin déplacés ici ; **`TransformerBlock` unifié** avec option RoPE (`AdaptiveRoPE2D`) (§9, §10) ; **`SirenBlock` vérifié + modulation FiLM** (port CORAL, init finale alignée sur la référence SIREN) (§29) ; **`CiaoSRUpsampler`** vérifié + SDPA 4-D — remplaçant candidat de `BlockCrossAttentionUpsampler` pour SWINNO/MSSWINNO (voisinage K×K + PE Fourier intra-cellule, super-résolution à échelle arbitraire via `output_coords`) ; **attention groupée par cellule** sur grille régulière ratio entier → clés projetées une fois par cellule, pas de gather par pixel ni chunking (chemin gather+`chunk_size` conservé pour coords arbitraires) ; **câblé** dans MSSWINNO (`upscaler_type="ciao"`) et SwinNO (head optionnel `ciao_head`, 1:1) (§41, §42) |
 | **Blocs IT** | `pynop/core/blocks.py` | ✅ `SepLITBlock`/`SepNLITBlock`/`LITBlock` vérifiés — 3 bugs corrigés (§12) ; **`IAETBlock`** (style IAE-Net) vérifié contre l'implémentation officielle — 4 bugs corrigés (§16) |
 | **Dataloaders unifiés** | `pynop/dataloader/dataloader.py` | ✅ Réécrit : classe de base `TemporalWindowDataset` (fenêtres, normalisation, RAM/disk, contrat batch `(fields, t0[, cond])`) + 5 sous-classes par format — `PDEBenchDataSet`, `CustomDataset` (data+porosity, split natif par attribut), `Ayz2Dataset` (ex-NSH5 : fichiers séparés train/val, coefficients scalaires **et** champ spatial `a` → cond toujours renvoyé si présent), `TheWellDataSet` (+indexes/+shift/scale), `npyPDEDataset` ; protocole de split unifié `resolve_split_ids` (IDs explicites → splits natifs avec `n_train_samples`/`n_val_samples` → protocole PDEBench bit-identique) + `build_dataloaders` partagé train/eval (§23) ; **`SnapshotDataset`** = vue « classique » d'un dataset fenêtré `T_unroll=1` : une frame par échantillon `(field [C,H,W], t0[, cond])`, pour les phases qui consomment des snapshots individuels — `build_dataloaders(..., snapshot_mode=True)` ; mode slices aléatoires via clé `n_slices` de la phase (§35). ⚠️ Utilitaires conservés sans consommateur INR après la refonte mono-phase (nov. 2026) |
 | **Training (Lightning)** | `pynop/training/lightning_model.py` | ✅ Réécrit : `predict_derivative` (sortie dérivée **ou** absolue), derivative-loss configurable, base unique `MultiStepLightningBase`, compat. tous les modèles du dépôt, `DeepONetModel` dédié ; wrappers AE/`CausalNO` supprimés (§15) |
@@ -164,6 +164,17 @@ itérative, sur la branche `dev`.
   fenêtres pleine résolution de `SwinNO`. Config PDEBench : 1.19 M vs 1.37 M params, sorties sans
   corrélation à l'init aléatoire.
 
+### SDPA — les backends fusionnés rejettent les entrées 5-D (nov. 2026, §41)
+- `F.scaled_dot_product_attention` : flash / mem-efficient n'acceptent que des tenseurs **≤ 4-D**
+  (`[batch, heads, seq, head_dim]`). Un layout 5-D `[B, h, Nq, Lq, d]` (ex. cross-attention avec
+  longueur de query explicite) tombe **silencieusement sur le backend math** — vérifié A6000 /
+  torch 2.14+cu130 (« No available kernel » pour tout shape 5-D, y compris self-attn Lq=Lk=9 ; les
+  shapes 4-D passent). Pour une attention où chaque élément d'un axe attend sur ses propres clés :
+  **plier cet axe dans le batch** (`[B·Nq, h, 1, d]` × `[B·Nq, h, K², d]`). En fp32 (mode du repo)
+  c'est le backend math de toute façon — l'impact ne se voit qu'en bf16/fp16 sur GPU. Pattern appliqué
+  dans `CiaoSRUpsampler._cross_attend` ; test de régression sous contexte flash-only
+  (`tests/test_ciao_sr_upsampler.py`).
+
 ### Notebooks d'entraînement PDEBench (oct. 2026)
 - Un notebook par modèle dans `/run/media/jlux/SSD2/pyNOP/training_<Model>_PDEBench.ipynb` :
   ITLNO, LatentGalerkin, Transolver_linear, Transolver3, LNO, FNOvanilla, tuckerFNO, MSSwinNO (2 étapes),
@@ -184,7 +195,10 @@ itérative, sur la branche `dev`.
   LatentGalerkin, SwinNO, MSSwinNO_1stage, MSSwinNO, Transolver_linear, Transolver3 — `model_ITLNO.json`
   supprimé avec le modèle) + **un seul `training_PDEBench.json` partagé** (mêmes params d'entraînement pour
   tous). Usage :
-  `python -m pynop.training.train configs/model_<name>.json configs/training_PDEBench.json [--pretrain]`.
+   `python -m pynop.training.train configs/model_<name>.json configs/training_PDEBench.json [--pretrain]`.
+- **Variantes A/B CiaoSR** (§42) : `model_SwinNOx4_ciao.json` (SwinNOx4 + `ciao_head: true`) et
+  `model_MSSwinNOv2_ciao.json` (MSSWinNOv2 + `upscaler_type: "ciao"`) — même base que leurs modèles de
+  référence, seule l'option CiaoSR est activée ; pour l'A/B entraînement vs `SwinNOx4` / `MSSwinNOv2`.
 - Conventions : `in_channels = 2 × input_steps(10) = 20` matérialisé ; `"activation": "GELU"` en string
   (résolu par `build_model`) ; tuples → listes ; **`verbose` omis** pour LatentGalerkin
   (`build_model` le désactive alors, comme les notebooks avant fit). Le champ `"name"` = nom d'exécution
@@ -346,15 +360,19 @@ itérative, sur la branche `dev`.
 ---
 
 ## Prochaines étapes (session suivante)
-1. [ ] **INR : entraînement réel PDEBench** — protocole mono-phase standard (`configs/model_INR.json` +
+1. [ ] **SWINNO/MSSWINNO : A/B entraînement `CiaoSRUpsampler`** — câblage terminé (§42) : option
+      `upscaler_type="ciao"` sur MSSWINNO + head optionnel `ciao_head=True` sur SwinNO (1:1, input comme
+      shortcut), configs `model_SwinNOx4_ciao.json` / `model_MSSwinNOv2_ciao.json`. Reste : entraînement A/B
+      PDEBench pour valider le gain du voisinage K×K content-adaptive vs l'attention par cellule unique.
+2. [ ] **INR : entraînement réel PDEBench** — protocole mono-phase standard (`configs/model_INR.json` +
       `training_PDEBench.json`, driver classique). A/B à faire : encodeur `"window"` vs `"perceiver"`,
       et si besoin un code plus gros (M=64/d=128 actuel → M·d) ; évaluer par rollout complet (`pynop-eval`)
       et comparer R²/nRMSE aux autres modèles du dépôt sur le même dataset. Contexte : l'ancien protocole
       multi-phasé a été abandonné après résultats négatifs (§31–§39 — stagnation CAVIA, reachabilité de la
       famille décodeur sous K pas GD depuis z=0) ; la refonte entraîne directement end-to-end.
-2. [ ] **LNO** : obtenir le script/config d'entraînement exact → identifier et corriger le point
+3. [ ] **LNO** : obtenir le script/config d'entraînement exact → identifier et corriger le point
       de stagnation (candidats : loss relatif, grad clipping, LR+warmup, scheduler) (§4).
-3. [ ] Vérifier les classes restantes de `pynop/core/blocks.py` et `pynop/core/ops.py`.
+4. [ ] Vérifier les classes restantes de `pynop/core/blocks.py` et `pynop/core/ops.py`.
 
 > Historique des étapes terminées (DeepONet, SwinNO, UNet, UNO, Resnet unifiée, blocs IT, FNO,
 > lightning_model, IAETBlock, Transolver, driver CLI train.py, INR multi-phase §31–§39 + refonte mono-phase, …) : voir `docs/session-notes.md`.

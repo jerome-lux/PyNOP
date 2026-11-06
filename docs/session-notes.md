@@ -2537,3 +2537,106 @@ anciens (attention Galerkin, encodeur auto-décodage) ne se chargent plus — ru
 - **Prochaine étape** : entraînement réel PDEBench (protocole standard), A/B encodeur `"window"` vs
   `"perceiver"`, comparaison R²/nRMSE aux autres modèles du dépôt sur le même dataset.
 
+### 41. `CiaoSRUpsampler` — vérification + passage SDPA (`pynop/core/blocks.py`, `tests/test_ciao_sr_upsampler.py`)
+
+**Contexte** : nouveau bloc intégré par l'utilisateur, destiné à remplacer
+`BlockCrossAttentionUpsampler` dans SWINNO/MSSWINNO. Chaque pixel de sortie attend sur un voisinage
+K×K de tokens latents (softmax non-trivial, agrégation content-adaptive), avec query enrichie d'un PE
+de Fourier encodant la position relative intra-cellule + la taille de cellule `(1/M2, 1/M1)`
+(invariance d'échelle) ; `output_coords` optionnel → super-résolution à échelle arbitraire sans
+réentraînement. Contrat drop-in : même signature `(z_grid [B,M1,M2,D], shortcut [B,H,W,C])`,
+channels-last, résidu + MLP.
+
+**Vérification de la logique** :
+- `_fourier_pe` (`[...,C] → [..., C·2·n_bands]`, `pe_dim` cohérent avec l'entrée de `q_proj`) : OK.
+- `_extract_patches` (replicate padding + `F.unfold` : un patch K×K **centré** par cellule, split des
+  canaux `view(B,D,K²,L)` conforme au layout column-major d'unfold, ordre row-major des cellules
+  cohérent avec `flat_cell = cell_y·M2+cell_x`) : OK — validé par test (token central du patch = la
+  cellule elle-même ; padding replicate aux bords).
+- Gather chunké par indexation avancée (`patches[b_idx[:,None].expand(B,Nc), flat_cell[:,sl]]`),
+  structure résidu + MLP identique à `BlockCrossAttentionUpsampler` : OK.
+- **Bug corrigé — clamp du mapping de coordonnées** : la borne haute `clamp(0, M - 1 - 1e-6)`
+  repoussait toute coordonnée continue dans `[M-1, M)` (toute la dernière ligne/colonne latente) vers
+  la cellule `M-2` avec position relative ≈ 1. Affectait aussi le chemin grille régulière par défaut :
+  W=64/M2=8 → ~8 dernières colonnes de sortie mal mappées (voisinage K×K décalé d'une cellule à
+  gauche). Fix : `clamp(0, M - 1e-6)` — `[M-1, M)` mappe sur la dernière cellule avec sa vraie
+  position relative ; seules les coordonnées ≥ 1.0 sont pincées sur la cellule bord. Le mapping est
+  extrait dans `_cell_coordinates` (testable) + test de régression dédié.
+
+**Passage SDPA** (`_cross_attend`) : matmul/softmax/matmul manuels remplacés par
+`F.scaled_dot_product_attention(q, k, v, scale=self.scale)` (convention du repo, cf. `WindowAttention`).
+Pas de masque nécessaire (padding replicate → les K² clés sont toujours valides).
+- ⚠️ **Gotcha — les backends fusionnés SDPA rejettent les entrées 5-D** : le layout `[B, h, Nq, 1, d]`
+  tombait **silencieusement** sur le backend math (vérifié A6000 / torch 2.14+cu130 : flash et
+  mem-efficient échouent « No available kernel » pour tout shape 5-D — y compris self-attention avec
+  Lq=Lk=9 — alors que les shapes 4-D passent). Fix : plier `(B, Nq)` dans le batch → cross-attention
+  4-D standard `[B·Nq, h, 1, d]` × `[B·Nq, h, K², d]`. En fp32 (mode d'entraînement du repo) c'est le
+  backend math de toute façon — calcul identique à l'implémentation manuelle ; le gain ne se voit qu'en
+  bf16/fp16 sur GPU. Test de régression sous contexte `sdpa_kernel(FLASH_ATTENTION)` (CUDA/bf16).
+
+#### Optimisation mémoire — attention groupée par cellule (suite)
+
+Question posée : `F.unfold` crée-t-il un grand tenseur ? Analyse : **non** — l'output d'unfold est
+`[B, M1·M2, K², D]` sur la grille *latente* (petite par design : ~5 MB pour 16×16/D=128). Le vrai
+goulot était le gather **par pixel** de `forward` (`[B, H·W, K², D]`, ~0.9 GB à 256²/D=128 sans
+chunking) — ce que bornait `chunk_size`.
+
+Refonte : sur grille régulière à ratio entier (le cas SWINNO/MSSWINNO), les r² pixels d'une cellule
+partagent le **même** voisinage K×K → `_attend_cell_grouped` regroupe les queries par cellule et
+projette les clés/valeurs **une fois par cellule** (`B·M1·M2·K²·D`, ~5 MB) au lieu d'une fois par
+pixel : pic mémoire divisé par le ratio de sur-échantillonnage au carré, **plus aucun chunking
+nécessaire** sur ce chemin. `forward` dispatche : groupée si `output_coords is None` et
+`H%M1==0 and W%M2==0 and H>=M1 and W>=M2`, sinon `_attend_gathered` (ancien chemin chunké, conservé
+pour coords arbitraires / ratios non entiers). Les deux chemins sont mathématiquement identiques par
+query (indépendance) — validé par test d'équivalence. `_cross_attend` unifié en primitive
+« chaque élément de batch attend sur ses propres clés » (`q [Bp, Nq, D]`, `kv_src [Bp, K2, D]`) —
+layout 4-D standard SDPA, plus besoin du trick Lq=1.
+
+**Validations** : 20 tests unitaires (`tests/test_ciao_sr_upsampler.py`) — validation init (neighbor_k
+impair, divisibilité têtes), mapping de coordonnées (régression clamp, clamp hors-borne, encodage taille
+de cellule), extraction des patches (centrage, padding replicate), fidélité SDPA vs référence manuelle +
+backend fusionné CUDA, **équivalence groupée/gather** + **pic mémoire CUDA** (groupée économise >100 MB à
+128²/D=128), forward (shapes, résolutions **non divisibles** — pas d'exigence H%M1==0, coords arbitraires,
+défaut == centres de pixels explicites, chunké == non-chunké, flux gradients). Suite complète :
+**436 passed**. GPU A6000 : forward+backward fp32 256×256 OK sur les deux chemins (groupée sans chunking ;
+gather avec `chunk_size=4096`), grads finis.
+
+**État** : bloc vérifié et prêt ; câblage fait dans §42.
+
+### 42. Câblage `CiaoSRUpsampler` dans SWINNO/MSSWINNO (`pynop/models/SWIN.py`, `configs/`, `tests/test_swin_ciao_upscaler.py`)
+
+**Contexte** : suite de §41 — intégrer le bloc vérifié comme **option**, en conservant la rétro-compatibilité
+(par défaut on n'utilise pas ce bloc pour ne pas casser les anciennes configs). Deux points d'intégration.
+
+**MSSWINNO / `MultiscaleCADecoder`** : nouvelle option `upscaler_type` (défaut `"block"` =
+`BlockCrossAttentionUpsampler`, rétro-compatible) ou `"ciao"` (`CiaoSRUpsampler`) — appliquée à **chaque** stage
+du décodeur. Type inconnu → `ValueError`. Knobs ciao threadés : `neighbor_k` (défaut 3, impair),
+`n_fourier_bands` (défaut 16) ; ignorés en mode `"block"`. Contrat drop-in respecté : même appel
+`upscaler(z, shortcut)` dans `MultiscaleCADecoder.forward`. Les ratios de sur-échantillonnage du décodeur sont
+entiers → le chemin **groupé par cellule** est utilisé (pas de chunking).
+
+**SwinNO** : SwinNO ne fait pas de downsampling → pas de stage d'upsampling à remplacer. Nouvelle option
+`ciao_head` (défaut `False`) qui ajoute un head `CiaoSRUpsampler(latent_dim=D, shortcut_dim=D)` **après la pile
+Swin et avant `out_proj`**. Comme il n'y a pas de grille basse résolution à inverser, le bloc tourne en **1:1
+(pas d'upsampling)** : chaque pixel de sortie attend sur un voisinage K×K des tokens latents pleine résolution
+(mixing local content-adaptive), avec les **features d'input liftées** (`x_input`, post-mixer) comme
+shortcut/résidu. `out_proj` (inchangé) projette ensuite D → out_channels — même pattern que le décodeur MSSWINNO
+où l'upscaler opère en espace latent. `ciao_head=False` → `self.ciao_head = None`, pas de paramètre ajouté,
+**state-dict identique** (rétro-compatibilité checkpoints).
+
+**Configs** : deux nouvelles configs A/B — `model_SwinNOx4_ciao.json` (basée sur SwinNOx4 + `ciao_head: true`) et
+`model_MSSwinNOv2_ciao.json` (basée sur MSSWinNOv2 + `upscaler_type: "ciao"`). `neighbor_k`/`n_fourier_bands`
+laissés aux défauts.
+
+**Validations** : 17 tests (`tests/test_swin_ciao_upscaler.py`) — SwinNO : absence du head par défaut (pas de clés
+`ciao_head.*`), shape forward, le head modifie bien la sortie (branche vivante), flux gradients input + head,
+invariance de résolution, rejet `neighbor_k` pair ; MSSWINNO : upscaler `"block"` par défaut (state-dict sans ciao),
+`"ciao"` → tous les stages sont des `CiaoSRUpsampler`, type invalide rejeté, forward+grads, block vs ciao diffèrent à
+poids partagés ; build via `build_model` des deux configs + forward. Suite complète : **453 passed**. GPU A6000 :
+forward+backward fp32 64×64/B=2 sur les deux configs — grads finis, upscalers ciao du décodeur reçoivent bien des
+gradients (vérifié par sous-module).
+
+**État** : câblage terminé et validé. Reste l'**A/B à l'entraînement** PDEBench pour mesurer le gain réel du voisinage
+K×K content-adaptive vs l'attention par cellule unique (`model_SwinNOx4_ciao` vs `SwinNOx4`, `MSSwinNOv2_ciao` vs
+`MSSwinNOv2`).
+

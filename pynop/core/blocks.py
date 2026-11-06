@@ -3619,23 +3619,43 @@ class BlockCrossAttentionUpsampler(nn.Module):
 
 
 class CiaoSRUpsampler(nn.Module):
-    """
-    CiaoSR-style upsampler.
+    """CiaoSR-style upsampler: each output pixel attends to a K×K neighborhood of latent tokens.
 
-    Chaque pixel de sortie attend sur un voisinage KxK de tokens latents,
-    avec une query enrichie d'un PE de Fourier encodant :
-      - la position relative dans la cellule latente  → précision sub-cellule
-      - la taille de la cellule (1/M1, 1/M2)          → invariance à l'échelle
+    Drop-in replacement for :class:`BlockCrossAttentionUpsampler` (same
+    ``(z_grid, shortcut)`` channels-last contract and residual + MLP output), with three
+    differences:
 
-    Différence clé avec BlockCrossAttentionUpsampler :
-      - K*K > 1 voisins → softmax non-trivial, agrégation content-adaptive
-      - PE de position → la query sait où elle est dans la cellule
-      - output_coords optionnel → super-résolution à échelle arbitraire
-        sans réentraînement
+      - every query aggregates over ``neighbor_k**2 > 1`` neighboring tokens instead of a
+        single one, so the softmax is non-trivial and content-adaptive;
+      - each query is enriched with a fixed Fourier positional encoding of its relative
+        position inside the latent cell (sub-cell precision) and of the cell size
+        ``(1/M2, 1/M1)`` (scale invariance);
+      - an optional ``output_coords`` argument allows querying arbitrary normalized
+        positions in [0, 1]^2, so a trained block can super-resolve to any output scale
+        without retraining.
 
-    Mémoire peak : B x H x W x K² x D flottants pour le tenseur neighbors.
-    Pour H=W=256, K=3, D=128 : ~1.2 GB → utiliser chunk_size (ex. 4096).
-    Pour H=W=64  , K=3, D=128 : ~75 MB  → pas besoin de chunking.
+    Memory: :meth:`forward` dispatches between two attention layouts:
+
+      - regular grid with an integer upsampling ratio (the SWINNO/MSSWINNO case): the r²
+        pixels of each latent cell share one K×K neighborhood, so keys/values are projected
+        once per cell — peak ``B x M1*M2 x K^2 x D`` (~5 MB for a 16x16 latent at D=128),
+        no chunking needed;
+      - arbitrary ``output_coords`` or non-integer ratio: each pixel's neighborhood is
+        gathered (``B x Nq x K^2 x D`` per chunk, plus its projected K/V copy) and bounded
+        by ``chunk_size`` — e.g. B=1, H=W=256, K=3, D=128: ~0.9 GB unchunked -> pass
+        ``chunk_size`` (e.g. 4096).
+
+    Args:
+        latent_dim: Dimension of the low-res latent grid features (D).
+        shortcut_dim: Dimension of the high-res shortcut features (C).
+        num_heads: Number of attention heads; ``latent_dim`` must be divisible by it.
+        neighbor_k: Side length of the square token neighborhood (must be odd, default 3).
+        n_fourier_bands: Number of log-spaced Fourier bands per PE coordinate.
+        activation: Activation class used in the output MLP.
+        mlp_factor: Expansion factor of the output MLP.
+        chunk_size: Maximum number of output pixels processed per attention chunk on the
+            gather path; bounds peak memory for arbitrary coordinates (default ``None`` =
+            process all at once). Ignored by the cell-grouped path.
     """
 
     def __init__(
@@ -3650,8 +3670,10 @@ class CiaoSRUpsampler(nn.Module):
         chunk_size: Optional[int] = None,
     ):
         super().__init__()
-        assert neighbor_k % 2 == 1, "neighbor_k doit être impair (padding symétrique)"
-        assert latent_dim % num_heads == 0
+        if neighbor_k % 2 != 1:
+            raise ValueError(f"neighbor_k must be odd (symmetric padding), got {neighbor_k}")
+        if latent_dim % num_heads != 0:
+            raise ValueError(f"latent_dim ({latent_dim}) must be divisible by num_heads ({num_heads})")
 
         self.num_heads = num_heads
         self.neighbor_k = neighbor_k
@@ -3659,7 +3681,7 @@ class CiaoSRUpsampler(nn.Module):
         self.chunk_size = chunk_size
         self.scale = (latent_dim // num_heads) ** -0.5
 
-        # PE : (rel_x, rel_y, cell_w, cell_h) × (sin + cos) × n_fourier_bands
+        # PE: (rel_x, rel_y, cell_w, cell_h) x (sin + cos) x n_fourier_bands
         pe_dim = 4 * 2 * n_fourier_bands
 
         self.q_proj = nn.Linear(shortcut_dim + pe_dim, latent_dim)
@@ -3674,30 +3696,43 @@ class CiaoSRUpsampler(nn.Module):
         self.latent_norm = nn.RMSNorm(latent_dim)
         self.out_norm = nn.RMSNorm(shortcut_dim)
 
-        # Bandes de Fourier log-espacées, fixes
+        # Fixed log-spaced Fourier frequency bands (pi * 2^i).
         self.register_buffer(
             "freq_bands",
             torch.pi * 2.0 ** torch.linspace(0, n_fourier_bands - 1, n_fourier_bands),
         )  # [n_fourier_bands]
 
-    # ── PE ──────────────────────────────────────────────────────────────
+    # ── positional encoding ─────────────────────────────────────────────
 
     def _fourier_pe(self, coords: torch.Tensor) -> torch.Tensor:
-        """
-        coords : [..., C]  valeurs quelconques dans [0, 1]
-        retour : [..., C * 2 * n_fourier_bands]
+        """Fixed Fourier positional encoding of normalized coordinates.
+
+        Args:
+            coords: Tensor of shape ``[..., C]`` with values in [0, 1].
+
+        Returns:
+            Tensor of shape ``[..., C * 2 * n_fourier_bands]``: for each coordinate, the
+            sin/cos pair at every log-spaced frequency (pi * 2^i), concatenated per
+            coordinate.
         """
         x = coords.unsqueeze(-1) * self.freq_bands  # [..., C, n_bands]
         return torch.cat([x.sin(), x.cos()], dim=-1).flatten(-2)
 
-    # ── extraction des voisinages ────────────────────────────────────────
+    # ── neighborhood extraction ─────────────────────────────────────────
 
     def _extract_patches(self, z_grid: torch.Tensor) -> torch.Tensor:
-        """
-        Retourne le patch KxK centré sur chaque cellule du latent.
+        """Gather the K×K neighborhood centered on every latent cell.
 
-        z_grid  : [B, M1, M2, D]
-        retour  : [B, M1*M2, K*K, D]  — même ordre ligne-major que cell_y*M2+cell_x
+        Boundary cells use replicate padding so edge neighborhoods stay valid (edge
+        tokens are repeated instead of zero-filled).
+
+        Args:
+            z_grid: Low-res latent grid, shape [B, M1, M2, D].
+
+        Returns:
+            Tensor of shape [B, M1*M2, K*K, D]; the cell axis is row-major over cells
+            (index = cell_y * M2 + cell_x, matching ``flat_cell`` in :meth:`forward`) and
+            the neighborhood axis is row-major over the (dy, dx) offsets.
         """
         B, M1, M2, D = z_grid.shape
         K, pad = self.neighbor_k, self.neighbor_k // 2
@@ -3718,28 +3753,144 @@ class CiaoSRUpsampler(nn.Module):
 
     # ── attention ────────────────────────────────────────────────────────
 
-    def _cross_attend(
-        self,
-        q: torch.Tensor,  # [B, Nq, D]
-        neighbors: torch.Tensor,  # [B, Nq, K*K, D]
-    ) -> torch.Tensor:
-        """Cross-attention : 1 query sur K² clés. Retourne [B, Nq, D]."""
-        B, Nq, K2, D = neighbors.shape
+    def _cross_attend(self, q: torch.Tensor, kv_src: torch.Tensor) -> torch.Tensor:
+        """Multi-head cross-attention with per-batch-element keys.
+
+        Each of the ``Bp`` batch elements attends its ``Nq`` queries to its own ``K2``
+        keys (the key/value source is projected internally). Computed with the fused
+        :func:`torch.nn.functional.scaled_dot_product_attention` kernel as a standard
+        4-D call — no mask needed, since replicate padding in :meth:`_extract_patches`
+        makes all K² keys valid for every query.
+
+        Args:
+            q: Query features, shape [Bp, Nq, D].
+            kv_src: Key/value source features, shape [Bp, K2, D] (same batch as ``q``).
+
+        Returns:
+            Aggregated context, shape [Bp, Nq, D].
+        """
+        Bp, Nq, D = q.shape
+        K2 = kv_src.shape[1]
         h, d = self.num_heads, D // self.num_heads
 
-        kv = self.kv_proj(neighbors)  # [B, Nq, K*K, 2D]
-        k, v = kv.chunk(2, dim=-1)  # [B, Nq, K*K, D]
+        kv = self.kv_proj(kv_src)  # [Bp, K2, 2D]
+        k, v = kv.chunk(2, dim=-1)  # [Bp, K2, D] each
 
-        # Reshape multi-têtes : [B, h, Nq, *, d]
-        q = q.view(B, Nq, h, d).permute(0, 2, 1, 3).unsqueeze(-2)  # [B, h, Nq, 1, d]
-        k = k.view(B, Nq, K2, h, d).permute(0, 3, 1, 2, 4)  # [B, h, Nq, K2, d]
-        v = v.view(B, Nq, K2, h, d).permute(0, 3, 1, 2, 4)
+        qh = q.reshape(Bp, Nq, h, d).permute(0, 2, 1, 3)  # [Bp, h, Nq, d]
+        kh = k.reshape(Bp, K2, h, d).permute(0, 2, 1, 3)  # [Bp, h, K2, d]
+        vh = v.reshape(Bp, K2, h, d).permute(0, 2, 1, 3)
 
-        attn = (q @ k.transpose(-1, -2)) * self.scale  # [B, h, Nq, 1, K2]
-        attn = attn.softmax(dim=-1)
-        out = (attn @ v).squeeze(-2)  # [B, h, Nq, d]
+        out = F.scaled_dot_product_attention(qh, kh, vh, scale=self.scale)  # [Bp, h, Nq, d]
+        return out.permute(0, 2, 1, 3).reshape(Bp, Nq, D)
 
-        return out.permute(0, 2, 1, 3).reshape(B, Nq, D)
+    def _attend_cell_grouped(
+        self, q: torch.Tensor, patches: torch.Tensor, B: int, M1: int, M2: int, H: int, W: int
+    ) -> torch.Tensor:
+        """Cell-grouped attention for regular grids with an integer upsampling ratio.
+
+        The ``rh*rw`` pixels of each latent cell share one K×K neighborhood, so the keys/
+        values are projected once per cell (B·M1·M2·K²·D) instead of once per pixel
+        (B·H·W·K²·D): peak memory drops by the squared upsampling ratio and no chunking
+        is needed.
+
+        Args:
+            q: Per-pixel query features, shape [B, H, W, D].
+            patches: K×K neighborhood of every latent cell, shape [B, M1*M2, K*K, D].
+            B, M1, M2, H, W: Batch and grid sizes (``H % M1 == 0``, ``W % M2 == 0``,
+                ``H >= M1``, ``W >= M2``).
+
+        Returns:
+            Aggregated context, shape [B, H, W, D].
+        """
+        rh, rw = H // M1, W // M2
+        # Group each cell's pixels: [B, M1, M2, rh*rw, D] -> [B*M1*M2, rh*rw, D].
+        qg = (
+            q.view(B, M1, rh, M2, rw, -1)
+            .permute(0, 1, 3, 2, 4, 5)
+            .reshape(B * M1 * M2, rh * rw, -1)
+        )
+        out = self._cross_attend(qg, patches.reshape(B * M1 * M2, -1, q.shape[-1]))
+        # Scatter back to the pixel grid: [B*M1*M2, rh*rw, D] -> [B, H, W, D].
+        return (
+            out.view(B, M1, M2, rh, rw, -1)
+            .permute(0, 1, 3, 2, 4, 5)
+            .reshape(B, H, W, -1)
+        )
+
+    def _attend_gathered(
+        self, q: torch.Tensor, flat_cell: torch.Tensor, patches: torch.Tensor, B: int, H: int, W: int
+    ) -> torch.Tensor:
+        """Per-pixel gather + attend for arbitrary coordinates / non-integer ratios.
+
+        Materializes each pixel's K×K neighborhood (B·Nc·K²·D per chunk) — bounded by
+        ``chunk_size``; used only when the cell-grouped layout does not apply.
+
+        Args:
+            q: Per-pixel query features, shape [B, H, W, D].
+            flat_cell: Linear latent-cell index of every pixel, shape [B, H, W].
+            patches: K×K neighborhood of every latent cell, shape [B, M1*M2, K*K, D].
+            B, H, W: Batch and output grid sizes.
+
+        Returns:
+            Aggregated context, shape [B, H, W, D].
+        """
+        q = q.view(B, H * W, -1)
+        flat_cell = flat_cell.reshape(B, H * W)
+        chunk = self.chunk_size or (H * W)
+        b_idx = torch.arange(B, device=q.device)  # [B]
+        chunks = []
+
+        for start in range(0, H * W, chunk):
+            sl = slice(start, start + chunk)
+            Nc = flat_cell[:, sl].shape[1]
+
+            # K×K neighborhood of each query in the chunk: [B, Nc, K*K, D]
+            nb = patches[b_idx[:, None].expand(B, Nc), flat_cell[:, sl]]
+            out_c = self._cross_attend(q[:, sl].reshape(B * Nc, 1, -1), nb.reshape(B * Nc, -1, q.shape[-1]))
+            chunks.append(out_c.view(B, Nc, -1))
+
+        return torch.cat(chunks, dim=1).view(B, H, W, -1)
+
+    # ── coordinate mapping ───────────────────────────────────────────────
+
+    def _cell_coordinates(
+        self, output_coords: torch.Tensor, M1: int, M2: int
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
+        """Map normalized output positions to latent-cell indices and PE coordinates.
+
+        Args:
+            output_coords: Normalized positions (x=col, y=row) in [0, 1]^2, shape
+                [B, H, W, 2].
+            M1: Number of latent cells along the row axis (y).
+            M2: Number of latent cells along the column axis (x).
+
+        Returns:
+            A tuple ``(flat_cell, coord4)`` where ``flat_cell`` is an integer tensor of
+            shape [B, H, W] with values in [0, M1*M2) computed as cell_y * M2 + cell_x,
+            and ``coord4`` is a float tensor of shape [B, H, W, 4] holding
+            (rel_x, rel_y, 1/M2, 1/M1) — the Fourier-PE input.
+        """
+        # Continuous latent-space coordinates, clamped to [0, M - eps]: out-of-range
+        # queries pin to the border cell instead of indexing out of bounds. The upper
+        # bound is M - eps (NOT M - 1 - eps): a coordinate inside the last row/column,
+        # i.e. in [M-1, M), must map to that last cell with its true relative position.
+        lat_x = (output_coords[..., 0] * M2).clamp(0, M2 - 1e-6)  # [B, H, W]
+        lat_y = (output_coords[..., 1] * M1).clamp(0, M1 - 1e-6)
+        cell_x = lat_x.long()
+        cell_y = lat_y.long()
+
+        # Relative position in [0, 1) + cell size (scale invariance).
+        coord4 = torch.stack(
+            [
+                lat_x - cell_x.float(),  # rel_x
+                lat_y - cell_y.float(),  # rel_y
+                torch.full_like(lat_x, 1.0 / M2),  # cell width: encodes the scale
+                torch.full_like(lat_y, 1.0 / M1),  # cell height
+            ],
+            dim=-1,
+        )  # [B, H, W, 4]
+
+        return (cell_y * M2 + cell_x).to(torch.long), coord4
 
     # ── forward ──────────────────────────────────────────────────────────
 
@@ -3747,13 +3898,21 @@ class CiaoSRUpsampler(nn.Module):
         self,
         z_grid: torch.Tensor,  # [B, M1, M2, D]
         shortcut: torch.Tensor,  # [B, H,  W,  C]
-        output_coords: Optional[torch.Tensor] = None,  # [B, H,  W,  2] ∈ [0,1]
+        output_coords: Optional[torch.Tensor] = None,  # [B, H,  W,  2] in [0, 1]^2
     ) -> torch.Tensor:
-        """
-        output_coords : positions (x=col, y=row) normalisées dans [0,1]².
-          • None    → grille régulière à la résolution (H, W) du shortcut.
-          • Tensor  → positions arbitraires ; permet la super-résolution à
-                      n'importe quelle échelle sans réentraînement.
+        """Upsample the latent grid to the resolution of ``shortcut``.
+
+        Args:
+            z_grid: Low-res latent grid, shape [B, M1, M2, D].
+            shortcut: High-res features, shape [B, H, W, C]; provides the query content
+                and is added back as a residual connection.
+            output_coords: Optional normalized positions (x=col, y=row) in [0, 1]^2,
+                shape [B, H, W, 2]. ``None`` uses the regular pixel-center grid of the
+                shortcut resolution; an explicit tensor enables super-resolution at any
+                arbitrary scale without retraining.
+
+        Returns:
+            Upsampled features of shape [B, H, W, C].
         """
         B, M1, M2, D = z_grid.shape
         _, H, W, C = shortcut.shape
@@ -3761,60 +3920,31 @@ class CiaoSRUpsampler(nn.Module):
         z_grid = self.latent_norm(z_grid)
         shortcut = self.q_norm(shortcut)
 
-        # ── 1. coordonnées de sortie ────────────────────────────────────
-        if output_coords is None:
+        # ── 1. output coordinates ───────────────────────────────────────
+        regular_grid = output_coords is None
+        if regular_grid:
             gy = (torch.arange(H, device=z_grid.device) + 0.5) / H
             gx = (torch.arange(W, device=z_grid.device) + 0.5) / W
             yy, xx = torch.meshgrid(gy, gx, indexing="ij")
-            output_coords = (
-                torch.stack([xx, yy], dim=-1).unsqueeze(0).expand(B, -1, -1, -1)  # [H, W, 2]
-            )  # [B, H, W, 2]
+            output_coords = torch.stack([xx, yy], dim=-1).unsqueeze(0).expand(B, -1, -1, -1)
 
-        # ── 2. index de cellule + position relative intra-cellule ───────
-        lat_x = (output_coords[..., 0] * M2).clamp(0, M2 - 1 - 1e-6)  # [B, H, W]
-        lat_y = (output_coords[..., 1] * M1).clamp(0, M1 - 1 - 1e-6)
-        cell_x = lat_x.long()
-        cell_y = lat_y.long()
+        # ── 2. cell index + relative position inside the cell ───────────
+        flat_cell, coord4 = self._cell_coordinates(output_coords, M1, M2)  # [B,H,W], [B,H,W,4]
 
-        # Position relative dans [0, 1) + taille de cellule (invariance d'échelle)
-        coord4 = torch.stack(
-            [
-                lat_x - cell_x.float(),  # rel_x
-                lat_y - cell_y.float(),  # rel_y
-                torch.full_like(lat_x, 1.0 / M2),  # cell_w : encode l'échelle
-                torch.full_like(lat_y, 1.0 / M1),  # cell_h
-            ],
-            dim=-1,
-        )  # [B, H, W, 4]
-
-        # ── 3. PE + projection query ────────────────────────────────────
+        # ── 3. positional encoding + query projection ───────────────────
         pe = self._fourier_pe(coord4)  # [B, H, W, pe_dim]
         q = self.q_proj(torch.cat([shortcut, pe], dim=-1))  # [B, H, W, D]
-        q = q.view(B, H * W, D)  # [B, H*W, D]
 
-        # ── 4. patches K×K de tout le latent ───────────────────────────
+        # ── 4. K×K patches of the whole latent grid ─────────────────────
         patches = self._extract_patches(z_grid)  # [B, M1*M2, K*K, D]
-        flat_cell = (cell_y * M2 + cell_x).view(B, H * W)  # [B, H*W] index linéaire
 
-        # ── 5. gather + attend (chunké pour borner la mémoire) ─────────
-        chunk = self.chunk_size or (H * W)
-        b_idx = torch.arange(B, device=z_grid.device)  # [B]
-        chunks = []
+        # ── 5. attend: cell-grouped (regular integer-ratio grid) or per-pixel gather ──
+        if regular_grid and H % M1 == 0 and W % M2 == 0 and H >= M1 and W >= M2:
+            out = self._attend_cell_grouped(q, patches, B, M1, M2, H, W)
+        else:
+            out = self._attend_gathered(q, flat_cell, patches, B, H, W)
 
-        for start in range(0, H * W, chunk):
-            sl = slice(start, start + chunk)
-            Nc = flat_cell[:, sl].shape[1]
-
-            # Voisinage K×K de chaque query du chunk : [B, Nc, K*K, D]
-            nb = patches[
-                b_idx[:, None].expand(B, Nc),
-                flat_cell[:, sl],
-            ]
-            chunks.append(self._cross_attend(q[:, sl], nb))  # [B, Nc, D]
-
-        out = torch.cat(chunks, dim=1).view(B, H, W, D)  # [B, H, W, D]
-
-        # ── 6. projection + résidu + MLP ───────────────────────────────
+        # ── 6. output projection + residual + MLP ───────────────────────
         out = self.out_proj(out)  # [B, H, W, C]
         out = out + shortcut
         out = out + self.mlp(self.out_norm(out))

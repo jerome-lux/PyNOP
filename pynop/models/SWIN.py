@@ -10,6 +10,7 @@ from ..core.blocks import (
     AdaptiveSwinBlock,
     PaddedSwinBlock,
     BlockCrossAttentionUpsampler,
+    CiaoSRUpsampler,
 )
 
 
@@ -31,6 +32,9 @@ class SwinNO(nn.Module):
         rmsnorm: bool = True,
         cond_dim: Optional[int] = None,
         ndim: int = 2,
+        ciao_head: bool = False,
+        neighbor_k: int = 3,
+        n_fourier_bands: int = 16,
     ):
         """Initialize the neural operator.
 
@@ -49,6 +53,17 @@ class SwinNO(nn.Module):
             rmsnorm: Use RMSNorm if True, else LayerNorm.
             cond_dim: If set, a conditioning field with this many channels is concatenated to the input.
             ndim: Number of spatial coordinates used as positional features.
+            ciao_head: If True, append a :class:`CiaoSRUpsampler` head after the Swin stack and
+                before ``out_proj``. The head refines each output pixel by attending to a K×K
+                neighborhood of the full-resolution latent tokens (content-adaptive local mixing),
+                using the lifted input features as its shortcut/residual. It does **not** change
+                the spatial resolution (no upsampling) — the block is used purely as a local
+                refinement head, since SwinNO has no downsampling stage to invert. Default False
+                keeps the original architecture and state-dict for backward compatibility.
+            neighbor_k: Side length of the square token neighborhood for the CiaoSR head (must be
+                odd; ignored when ``ciao_head`` is False).
+            n_fourier_bands: Number of log-spaced Fourier bands per PE coordinate for the CiaoSR
+                head (ignored when ``ciao_head`` is False).
         """
         super().__init__()
 
@@ -103,6 +118,23 @@ class SwinNO(nn.Module):
         self.swin_layers = nn.Sequential(*blocks)
         self.out_proj = nn.Linear(latent_dim, out_channels)
 
+        # Optional CiaoSR local-refinement head. SwinNO has no downsampling stage to invert, so the
+        # block is used at 1:1 resolution (no upsampling): it refines each output pixel by attending
+        # to a K×K neighborhood of the full-resolution latent tokens, with the lifted input features
+        # as its shortcut/residual. ``None`` when disabled keeps the original state-dict intact.
+        if ciao_head:
+            self.ciao_head = CiaoSRUpsampler(
+                latent_dim=latent_dim,
+                shortcut_dim=latent_dim,
+                num_heads=num_heads,
+                neighbor_k=neighbor_k,
+                n_fourier_bands=n_fourier_bands,
+                activation=activation,
+                mlp_factor=mlp_factor,
+            )
+        else:
+            self.ciao_head = None
+
     def _get_coords(self, H: int, W: int, device: torch.device) -> Tuple[torch.Tensor, torch.Tensor]:
         y = torch.linspace(-1, 1, H, device=device)
         x = torch.linspace(-1, 1, W, device=device)
@@ -131,8 +163,17 @@ class SwinNO(nn.Module):
         pe = self.pos_encoder(in_coords).expand(B, -1, -1, -1)
         x = self.mixer(torch.cat([x, pe], dim=-1))
 
+        # Lifted input features in latent space — used as the CiaoSR head's shortcut/residual.
+        x_input = x
+
         # Process through Swin Blocks
         x = self.swin_layers(x)
+
+        # Optional local-refinement head: each output pixel attends to a K×K neighborhood of the
+        # full-resolution latent tokens (no upsampling — input and output share the same grid).
+        if self.ciao_head is not None:
+            x = self.ciao_head(x, x_input)
+
         x = self.out_proj(x)
         x = x.permute(0, 3, 1, 2)
 
@@ -359,6 +400,9 @@ class MultiscaleCADecoder(nn.Module):
         rmsnorm: bool = True,
         repeats: Union[List[int], int] = 1,
         activation: Callable = nn.GELU,
+        upscaler_type: str = "block",
+        neighbor_k: int = 3,
+        n_fourier_bands: int = 16,
     ):
         """
         Args:
@@ -370,6 +414,18 @@ class MultiscaleCADecoder(nn.Module):
             rmsnorm: Use RMSNorm if True, else LayerNorm.
             repeats: Number of self-attention block pairs per stage (int or list matching the number of stages).
             activation: Activation function class.
+            upscaler_type: Upsampler used at every decoder stage: ``"block"`` for
+                :class:`BlockCrossAttentionUpsampler` (each pixel attends to its single local
+                latent token) or ``"ciao"`` for :class:`CiaoSRUpsampler` (each pixel attends to a
+                K×K neighborhood of latent tokens, with Fourier sub-cell PE). Default ``"block"``.
+            neighbor_k: Side length of the square token neighborhood for the ``"ciao"`` upscaler
+                (must be odd; ignored by ``"block"``).
+            n_fourier_bands: Number of log-spaced Fourier bands per PE coordinate for the
+                ``"ciao"`` upscaler (ignored by ``"block"``).
+
+        Raises:
+            ValueError: If ``upscaler_type`` is not one of ``"block"`` / ``"ciao"``, or if a
+                stage's latent dimension is not divisible by ``n_heads`` for the ``"ciao"`` upscaler.
         """
         super().__init__()
         self.latent_dim = latent_dim
@@ -383,6 +439,13 @@ class MultiscaleCADecoder(nn.Module):
                 raise ValueError(f"Length of repeats ({len(repeats)}) must match num_stages ({num_stages})")
             self.repeats = repeats
 
+        upscaler_type = str(upscaler_type).lower()
+        if upscaler_type not in ("block", "ciao"):
+            raise ValueError(
+                f"Upscaler type {upscaler_type!r} is not supported. Supported types: 'block' or 'ciao'"
+            )
+        self.upscaler_type = upscaler_type
+
         self.stages = nn.ModuleList()
 
         for i, windows in enumerate(num_windows):
@@ -394,13 +457,24 @@ class MultiscaleCADecoder(nn.Module):
                 f"Current model dim: {self.latent_dim[i]}, next :level {self.latent_dim[i + 1]} | repeats: {stage_repeats}"
             )
 
-            upscaler = BlockCrossAttentionUpsampler(
-                latent_dim=current_dim,
-                shortcut_dim=next_dim,
-                num_heads=n_heads,
-                activation=activation,
-                mlp_factor=mlp_ratio,
-            )
+            if upscaler_type == "ciao":
+                upscaler = CiaoSRUpsampler(
+                    latent_dim=current_dim,
+                    shortcut_dim=next_dim,
+                    num_heads=n_heads,
+                    neighbor_k=neighbor_k,
+                    n_fourier_bands=n_fourier_bands,
+                    activation=activation,
+                    mlp_factor=mlp_ratio,
+                )
+            else:
+                upscaler = BlockCrossAttentionUpsampler(
+                    latent_dim=current_dim,
+                    shortcut_dim=next_dim,
+                    num_heads=n_heads,
+                    activation=activation,
+                    mlp_factor=mlp_ratio,
+                )
             self_attn_blocks = nn.ModuleList()
             if windows is not None:
                 for _ in range(stage_repeats):
@@ -512,6 +586,9 @@ class MultiscaleSWINNO(nn.Module):
         rmsnorm: bool = True,
         activation: Callable = nn.GELU,
         cond_dim: Optional[int] = None,
+        upscaler_type: str = "block",
+        neighbor_k: int = 3,
+        n_fourier_bands: int = 16,
     ):
         """
         Args:
@@ -528,6 +605,10 @@ class MultiscaleSWINNO(nn.Module):
             rmsnorm:           Use RMSNorm if True, else LayerNorm.
             activation:        Activation function class.
             cond_dim:          If set, a conditioning field with this many channels is concatenated to the input.
+            upscaler_type:     Decoder upsampler: ``"block"`` (default) or ``"ciao"`` — see
+                :class:`MultiscaleCADecoder`.
+            neighbor_k:        Neighborhood side for the ``"ciao"`` upscaler (odd; ignored by ``"block"``).
+            n_fourier_bands:   Fourier PE bands per coordinate for the ``"ciao"`` upscaler (ignored by ``"block"``).
         """
         super().__init__()
 
@@ -565,6 +646,9 @@ class MultiscaleSWINNO(nn.Module):
             rmsnorm=rmsnorm,
             activation=activation,
             repeats=dec_repeats,
+            upscaler_type=upscaler_type,
+            neighbor_k=neighbor_k,
+            n_fourier_bands=n_fourier_bands,
         )
 
     def encode(self, x: torch.Tensor) -> Tuple[torch.Tensor, List[torch.Tensor]]:
