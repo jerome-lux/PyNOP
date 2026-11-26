@@ -1,0 +1,43 @@
+{
+    "name": "MSSwinNOv2_ciao_no_final_swin_one_downscalev2",
+    "model": "MultiscaleSWINNO",
+    "params": {
+        "in_channels": 20,
+        "out_channels": 2,
+        "grid_resolutions": [
+            [
+                32,
+                32
+            ]
+        ],
+        "enc_num_windows": [
+            [
+                4,
+                4
+            ]
+        ],
+        "dec_num_windows": [
+            [
+                8,
+                8
+            ]
+        ],
+        "model_dim": [
+            256,
+            256,
+            256
+        ],
+        "num_heads": 4,
+        "mlp_factor": 2,
+        "activation": "GELU",
+        "rmsnorm": true,
+        "enc_repeats": [
+            4
+        ],
+        "dec_repeats": [
+            0
+        ],
+        "upscaler_type": "ciao",
+        "neighbor_k": 3
+    }
+}
