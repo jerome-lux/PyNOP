@@ -579,12 +579,18 @@ class MultiStepLightningBase(pl.LightningModule):
         }
 
     def _log_terms(self, terms: dict, prefix: str):
-        """Log the per-loss terms, the derivative loss and the RMSE."""
+        """Log the per-loss terms, the derivative loss and the RMSE.
+
+        All terms are logged to the loggers (CSV / TB / Aim) with ``on_epoch=True``.
+        None are shown on the tqdm progress bar (``prog_bar=False``) to keep the
+        postfix short and avoid terminal-width truncation. The full per-epoch
+        summary is printed once by :meth:`on_validation_end`.
+        """
         for i in range(len(self.loss_fn)):
-            self.log(f"{prefix}loss_{i}", terms["indiv_losses"][i], on_step=True, on_epoch=True, prog_bar=True)
+            self.log(f"{prefix}loss_{i}", terms["indiv_losses"][i], on_step=True, on_epoch=True, prog_bar=False)
         if self.derivative_loss_weight > 0:
-            self.log(f"{prefix}nMSEdt", terms["derivative_loss"], on_step=True, on_epoch=True, prog_bar=True)
-        self.log(f"{prefix}RMSE", terms["rmse"], on_step=True, on_epoch=True, prog_bar=True)
+            self.log(f"{prefix}nMSEdt", terms["derivative_loss"], on_step=True, on_epoch=True, prog_bar=False)
+        self.log(f"{prefix}RMSE", terms["rmse"], on_step=True, on_epoch=True, prog_bar=False)
 
     def training_step(self, batch, batch_idx):
         inputs, time_idx, cond = self._unpack_batch(batch)
@@ -600,20 +606,16 @@ class MultiStepLightningBase(pl.LightningModule):
         self._log_terms(terms, prefix="")
         self.log("AR_steps", int(res["AR_steps"]), prog_bar=True)
         self.log("loss", terms["loss"], on_step=True, on_epoch=True, prog_bar=True)
-        # Both flags: the running mean updates live on the progress bar
-        # (``avg_loss_step``) and Lightning also records the per-epoch average
-        # (``avg_loss_epoch``). With ``on_epoch`` only, the value is computed
-        # after the train bar has already been closed for the epoch, so it
-        # would never be displayed.
+        # Running mean updated live; epoch average also recorded for loggers.
         self.log(
             "avg_loss",
             self.train_loss_avg.compute(),
             on_step=True,
             on_epoch=True,
-            prog_bar=True,
+            prog_bar=False,
             logger=True,
         )
-        self.log("lr", self.optimizer.param_groups[0]["lr"], prog_bar=True)
+        self.log("lr", self.optimizer.param_groups[0]["lr"], prog_bar=False)
         return terms["loss"]
 
     def validation_step(self, batch, batch_idx):
@@ -624,6 +626,73 @@ class MultiStepLightningBase(pl.LightningModule):
         self._log_terms(terms, prefix="val_")
         self.log("val_loss", terms["loss"], on_step=True, on_epoch=True, prog_bar=True, logger=True)
         return terms["loss"]
+
+    def on_validation_end(self):
+        """Print a per-epoch summary of train and validation metrics to stdout.
+
+        Called after the validation loop. At this point the train tqdm bar has
+        already been erased (``leave=False`` in
+        :func:`pynop.training.train.make_callbacks`), so a raw ``print`` here
+        produces a clean single line per epoch without any leftover progress-bar
+        trace. Gated behind ``trainer.progress_bar_callback is not None`` so that
+        runs with the progress bar disabled (e.g. tests, barebones mode) stay
+        silent.
+
+        Lightning calls this hook twice per epoch: the first time only
+        validation metrics are aggregated in ``callback_metrics``, the second
+        time train metrics are also present. We print on the second call so the
+        summary is complete.
+
+        The summary is built from ``trainer.callback_metrics`` which holds the
+        epoch-averaged values (metrics logged with ``on_epoch=True``).
+        """
+        trainer = getattr(self, "trainer", None)
+        if trainer is None or trainer.progress_bar_callback is None:
+            return
+
+        metrics = trainer.callback_metrics
+        # Lightning calls on_validation_end twice per epoch; skip the first
+        # (incomplete) call where train metrics are not yet aggregated.
+        if "loss" not in metrics or "val_loss" not in metrics:
+            return
+
+        epoch = self.current_epoch
+
+        def _value(key):
+            v = metrics.get(key)
+            if v is None:
+                return None
+            try:
+                return float(v)
+            except (TypeError, ValueError):
+                return None
+
+        train_loss = _value("loss")
+        val_loss = _value("val_loss")
+        train_rmse = _value("RMSE")
+        val_rmse = _value("val_RMSE")
+        lr = _value("lr")
+        ar_steps = metrics.get("AR_steps")
+
+        parts = [f"[Epoch {epoch}"]
+        if train_loss is not None:
+            parts.append(f"train_loss={train_loss:.4e}")
+        if val_loss is not None:
+            parts.append(f"val_loss={val_loss:.4e}")
+        if train_rmse is not None:
+            parts.append(f"RMSE={train_rmse:.4e}")
+        if val_rmse is not None:
+            parts.append(f"val_RMSE={val_rmse:.4e}")
+        if lr is not None:
+            parts.append(f"lr={lr:.2e}")
+        if ar_steps is not None:
+            try:
+                parts.append(f"AR_steps={int(ar_steps)}")
+            except (TypeError, ValueError):
+                pass
+        parts.append("]")
+
+        print(" | ".join(parts))
 
 
 # ---------------------------------------------------------------------------

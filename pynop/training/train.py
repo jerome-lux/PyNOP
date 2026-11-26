@@ -636,7 +636,11 @@ def make_callbacks(logdir: Path, start_monitoring: int) -> list:
             save_on_train_epoch_end=False,
         ),
         LearningRateMonitor(logging_interval="epoch"),
-        _ScientificTQDMProgressBar(leave=True),
+        # leave=False: the train tqdm bar is erased at epoch end so it does not
+        # leave a trailing line. The per-epoch summary is printed once by
+        # MultiStepLightningBase.on_validation_end (a plain stdout print, not
+        # limited by the tqdm bar width).
+        _ScientificTQDMProgressBar(leave=False),
     ]
 
 
@@ -958,6 +962,7 @@ def run_training(
         logger=loggers if loggers else False,
         num_sanity_val_steps=0,
         log_every_n_steps=int(trainer_cfg.get("log_every_n_steps", 50)),
+        enable_progress_bar=True,
     )
     gradient_clip_val = float(trainer_cfg.get("gradient_clip_val", 0.0))
     if gradient_clip_val > 0:
