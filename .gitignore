@@ -4,6 +4,10 @@
 pynop/proxy.py
 pynop/requests.jsonl
 
+### Session notes / agent instructions — keep local, never push to GitHub ###
+AGENTS.md
+docs/session-notes.md
+
 ### macOS ###
 # General
 .DS_Store
